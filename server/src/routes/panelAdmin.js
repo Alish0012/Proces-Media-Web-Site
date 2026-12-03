@@ -1,0 +1,222 @@
+// Müşteri Paneli — yönetici tarafı: Drive bağlantısı, istek onayı, müşteri yönetimi.
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const db = require('../db');
+const config = require('../config');
+const { requireRole } = require('../middleware/auth');
+const drive = require('../services/drive');
+const mailer = require('../services/mailer');
+
+const router = express.Router();
+const admin = requireRole('admin');
+const GB = 1024 ** 3;
+
+const logEvent = (userId, kind, detail) =>
+  db.query('INSERT INTO panel_events (user_id, kind, detail) VALUES ($1, $2, $3)', [userId, kind, detail]);
+
+// --- Google Drive bağlantısı ---
+router.get('/drive', admin, async (req, res, next) => {
+  try {
+    res.json(await drive.status());
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Google izin sayfasının adresini döner. state, bu yöneticiye ait kısa ömürlü imzalı bir token'dır
+// (callback'te başka birinin hesabının bağlanmasını / CSRF'yi önler).
+router.post('/drive/connect', admin, (req, res) => {
+  if (!drive.isConfigured()) {
+    return res.status(400).json({ error: 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET sunucuda tanımlı değil.' });
+  }
+  const state = jwt.sign({ sub: req.user.id, purpose: 'drive-connect' }, config.jwtSecret, { expiresIn: '10m' });
+  res.json({ url: drive.authUrl(state) });
+});
+
+// Google buraya yönlendirir (tarayıcı, oturum başlığı olmadan) — kimlik state ile doğrulanır.
+router.get('/drive/callback', async (req, res) => {
+  const back = (q) => res.redirect(`${config.webUrl}/yonetim?tab=panel&drive=${q}`);
+  try {
+    const payload = jwt.verify(String(req.query.state || ''), config.jwtSecret);
+    if (payload.purpose !== 'drive-connect') return back('error');
+    const { rows } = await db.query('SELECT role FROM users WHERE id = $1', [payload.sub]);
+    if (!rows[0] || !['admin', 'super_admin'].includes(rows[0].role)) return back('error');
+    if (req.query.error || !req.query.code) return back('cancelled');
+    await drive.connect(String(req.query.code));
+    back('ok');
+  } catch (err) {
+    console.error('Drive bağlantısı başarısız:', err.message, err.detail || '');
+    back('error');
+  }
+});
+
+// --- İstekler ---
+router.get('/requests', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT r.id, r.note, r.created_at, u.id AS user_id, u.name, u.email
+       FROM panel_requests r JOIN users u ON u.id = r.user_id
+       WHERE r.status = 'pending' ORDER BY r.created_at`
+    );
+    res.json({ requests: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/requests/:id/approve', admin, async (req, res, next) => {
+  try {
+    const quotaGb = Number(req.body.quotaGb);
+    if (!(quotaGb > 0 && quotaGb <= 2048)) return res.status(400).json({ error: 'Kota 1-2048 GB arası olmalı.' });
+    const { rows } = await db.query(
+      `SELECT r.user_id, u.name, u.email, c.drive_folder_id FROM panel_requests r
+       JOIN users u ON u.id = r.user_id LEFT JOIN panel_clients c ON c.user_id = r.user_id
+       WHERE r.id = $1 AND r.status = 'pending'`,
+      [Number(req.params.id)]
+    );
+    const r = rows[0];
+    if (!r) return res.status(404).json({ error: 'İstek bulunamadı.' });
+
+    // Müşterinin Drive klasörü ilk onayda açılır, sonraki onaylarda korunur.
+    let folderId = r.drive_folder_id;
+    if (!folderId) {
+      const created = await drive.createFolder(`${r.name} (${r.email})`, await drive.rootFolderId());
+      folderId = created.id;
+    }
+    await db.query(
+      `UPDATE panel_clients SET status = 'approved', upload_enabled = true, quota_bytes = $1,
+         drive_folder_id = $2, updated_at = now() WHERE user_id = $3`,
+      [Math.round(quotaGb * GB), folderId, r.user_id]
+    );
+    await db.query(
+      `UPDATE panel_requests SET status = 'approved', decided_by = $1, decided_at = now() WHERE id = $2`,
+      [req.user.id, Number(req.params.id)]
+    );
+    await logEvent(r.user_id, 'approved', `${quotaGb} GB`);
+    mailer
+      .sendPanelDecisionEmail(r.email, { approved: true, quotaGb })
+      .catch((e) => console.error('Onay e-postası gönderilemedi:', e.message));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/requests/:id/reject', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `UPDATE panel_requests SET status = 'rejected', decided_by = $1, decided_at = now()
+       WHERE id = $2 AND status = 'pending' RETURNING user_id`,
+      [req.user.id, Number(req.params.id)]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'İstek bulunamadı.' });
+    const userId = rows[0].user_id;
+    // Daha önce onaylanmış (klasörü olan) bir müşteri tekrar istek attıysa durumu reddedilir;
+    // dosyaları silinmez.
+    await db.query(`UPDATE panel_clients SET status = 'rejected', updated_at = now() WHERE user_id = $1`, [userId]);
+    await logEvent(userId, 'rejected', '');
+    const u = await db.query('SELECT email FROM users WHERE id = $1', [userId]);
+    mailer
+      .sendPanelDecisionEmail(u.rows[0].email, { approved: false })
+      .catch((e) => console.error('Ret e-postası gönderilemedi:', e.message));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Müşteriler ---
+router.get('/clients', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT c.user_id, c.status, c.upload_enabled, c.quota_bytes, c.created_at, u.name, u.email,
+         COALESCE(SUM(f.size_bytes) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready'), 0)::bigint AS used_bytes,
+         COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready') AS file_count
+       FROM panel_clients c JOIN users u ON u.id = c.user_id
+       LEFT JOIN panel_files f ON f.user_id = c.user_id
+       WHERE c.status <> 'pending' OR c.drive_folder_id IS NOT NULL
+       GROUP BY c.user_id, u.id ORDER BY u.name`
+    );
+    res.json({
+      clients: rows.map((c) => ({
+        ...c,
+        quota_bytes: Number(c.quota_bytes),
+        used_bytes: Number(c.used_bytes),
+        file_count: Number(c.file_count),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Durum (approved/frozen), yükleme izni ve kota güncellemesi.
+router.put('/clients/:userId', admin, async (req, res, next) => {
+  try {
+    const userId = Number(req.params.userId);
+    const { rows } = await db.query('SELECT * FROM panel_clients WHERE user_id = $1', [userId]);
+    const c = rows[0];
+    if (!c) return res.status(404).json({ error: 'Müşteri bulunamadı.' });
+    const status = req.body.status ?? c.status;
+    if (!['approved', 'frozen'].includes(status) && status !== c.status) {
+      return res.status(400).json({ error: 'Durum geçersiz.' });
+    }
+    if (status === 'approved' && !c.drive_folder_id) {
+      return res.status(400).json({ error: 'Önce isteği onaylayın.' });
+    }
+    const uploadEnabled = req.body.uploadEnabled ?? c.upload_enabled;
+    let quota = Number(c.quota_bytes);
+    if (req.body.quotaGb !== undefined) {
+      const gb = Number(req.body.quotaGb);
+      if (!(gb > 0 && gb <= 2048)) return res.status(400).json({ error: 'Kota 1-2048 GB arası olmalı.' });
+      quota = Math.round(gb * GB);
+    }
+    await db.query(
+      `UPDATE panel_clients SET status = $1, upload_enabled = $2, quota_bytes = $3, updated_at = now()
+       WHERE user_id = $4`,
+      [status, Boolean(uploadEnabled), quota, userId]
+    );
+    if (status !== c.status) await logEvent(userId, status === 'frozen' ? 'frozen' : 'unfrozen', '');
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Bir müşterinin tüm klasör ve dosyaları (düz liste; arayüz ağaç kurar).
+router.get('/clients/:userId/items', admin, async (req, res, next) => {
+  try {
+    const userId = Number(req.params.userId);
+    const [folders, files] = await Promise.all([
+      db.query(
+        `SELECT id, parent_id, name FROM panel_folders WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name`,
+        [userId]
+      ),
+      db.query(
+        `SELECT id, folder_id, name, size_bytes, mime_type, created_at FROM panel_files
+         WHERE user_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at DESC`,
+        [userId]
+      ),
+    ]);
+    res.json({
+      folders: folders.rows,
+      files: files.rows.map((f) => ({ ...f, size_bytes: Number(f.size_bytes) })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/events', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT e.id, e.kind, e.detail, e.created_at, u.name FROM panel_events e
+       LEFT JOIN users u ON u.id = e.user_id ORDER BY e.created_at DESC LIMIT 100`
+    );
+    res.json({ events: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

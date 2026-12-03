@@ -64,6 +64,8 @@ export default function Footer() {
                 <Link href="/hakkimizda" className="hover:text-paper">Hakkımızda</Link>
                 <Link href="/dilek-ve-oneri" className="hover:text-paper">İletişim</Link>
                 <Link href="/hesabim" className="hover:text-paper">Hesabım</Link>
+                <Link href="/panel" className="hover:text-paper">Müşteri Paneli</Link>
+                <Link href="/gizlilik" className="hover:text-paper">Gizlilik Politikası</Link>
               </div>
             </div>
           </div>

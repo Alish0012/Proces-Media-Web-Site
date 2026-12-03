@@ -95,9 +95,43 @@ async function sendFeedbackNotification(ownerEmail, { name, email, category, mes
   });
 }
 
+const esc = (s) =>
+  String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+async function sendPanelRequestNotification(ownerEmail, { name, email, note }) {
+  await send({
+    to: ownerEmail,
+    subject: `Yeni yükleme izni isteği: ${name}`,
+    html: `
+      <p><strong>${esc(name)}</strong> (${esc(email)}) Müşteri Paneli için yükleme izni istedi.</p>
+      ${note ? `<p><strong>Not:</strong> ${esc(note).replace(/\n/g, '<br>')}</p>` : ''}
+      <p><a href="${config.webUrl}/yonetim">Yönetim panelinden onayla veya reddet</a></p>
+    `,
+  });
+}
+
+async function sendPanelDecisionEmail(toEmail, { approved, quotaGb }) {
+  await send({
+    to: toEmail,
+    subject: approved ? 'Proces Media - Yükleme izniniz onaylandı' : 'Proces Media - Yükleme izni isteğiniz',
+    html: approved
+      ? `
+      <p>Merhaba,</p>
+      <p>Müşteri Paneli yükleme izniniz onaylandı. ${quotaGb} GB alanınız hazır.</p>
+      <p><a href="${config.webUrl}/panel">Panele girip dosyalarınızı yükleyebilirsiniz.</a></p>
+    `
+      : `
+      <p>Merhaba,</p>
+      <p>Müşteri Paneli yükleme izni isteğiniz şu an için onaylanmadı. Sorunuz varsa bizimle iletişime geçebilirsiniz.</p>
+    `,
+  });
+}
+
 module.exports = {
   sendPasswordResetEmail,
   sendPurchaseConfirmationEmail,
   sendNewSaleNotification,
   sendFeedbackNotification,
+  sendPanelRequestNotification,
+  sendPanelDecisionEmail,
 };

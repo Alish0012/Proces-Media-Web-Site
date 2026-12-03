@@ -6,8 +6,10 @@ import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { PortfolioItem, portfolioCategories } from '@/lib/portfolio';
+import PanelAdmin from '@/components/PanelAdmin';
+import ImageUpload from '@/components/ImageUpload';
 
-type Tab = 'codes' | 'portfolio' | 'users' | 'admins';
+type Tab = 'codes' | 'portfolio' | 'users' | 'admins' | 'panel';
 
 const isAdminRole = (r?: string) => r === 'admin' || r === 'super_admin';
 const roleLabel: Record<string, string> = {
@@ -41,6 +43,17 @@ export default function AdminPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
   const [tab, setTab] = useState<Tab>('codes');
+  const [driveResult, setDriveResult] = useState<string | null>(null);
+
+  // Google Drive bağlantısından dönüşte (?tab=panel&drive=ok) doğru sekmeyi aç.
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get('tab') === 'panel') setTab('panel');
+    if (q.get('drive')) {
+      setDriveResult(q.get('drive'));
+      window.history.replaceState(null, '', '/yonetim');
+    }
+  }, []);
 
   useEffect(() => {
     if (!loading && (!user || !isAdminRole(user.role))) router.push('/');
@@ -54,6 +67,7 @@ export default function AdminPage() {
         <span className="section-label">Yönetim</span>
         <h1 className="font-display mt-4 text-5xl font-semibold">Yönetici Paneli</h1>
         <div className="mt-8 flex flex-wrap gap-2">
+          <button className={tabBtn(tab === 'panel')} onClick={() => setTab('panel')}>Müşteri Paneli</button>
           <button className={tabBtn(tab === 'codes')} onClick={() => setTab('codes')}>Promosyon Kodları</button>
           <button className={tabBtn(tab === 'portfolio')} onClick={() => setTab('portfolio')}>Portföy</button>
           <button className={tabBtn(tab === 'users')} onClick={() => setTab('users')}>Kullanıcılar & Referanslar</button>
@@ -62,6 +76,7 @@ export default function AdminPage() {
           )}
         </div>
         <div className="mt-10">
+          {tab === 'panel' && <PanelAdmin driveResult={driveResult} />}
           {tab === 'codes' && <CodesAdmin />}
           {tab === 'portfolio' && <PortfolioAdmin />}
           {tab === 'users' && <UsersAdmin />}
@@ -207,6 +222,7 @@ const emptyItem = { category: 'video', title: '', description: '', mediaType: 'v
 
 function PortfolioAdmin() {
   const { call, error } = useApi();
+  const { token } = useAuth();
   const [items, setItems] = useState<PortfolioItem[]>([]);
   const [form, setForm] = useState(emptyItem);
   const [editId, setEditId] = useState<number | null>(null);
@@ -249,8 +265,25 @@ function PortfolioAdmin() {
           <option value="video" className="bg-surface">Video (YouTube, Vimeo veya .mp4)</option>
           <option value="image" className="bg-surface">Görsel</option>
         </select>
-        <input required type="url" placeholder="Medya bağlantısı (https://...)" value={form.mediaUrl} onChange={(e) => setForm({ ...form, mediaUrl: e.target.value })} className="input-field" />
-        <input type="url" placeholder="Kapak görseli (isteğe bağlı)" value={form.thumbnailUrl} onChange={(e) => setForm({ ...form, thumbnailUrl: e.target.value })} className="input-field" />
+        {form.mediaType === 'image' ? (
+          <div className="space-y-2">
+            {form.mediaUrl && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={form.mediaUrl} alt="" className="max-h-40 w-full rounded-lg object-cover" />
+            )}
+            <ImageUpload value={form.mediaUrl} onChange={(u) => setForm((f) => ({ ...f, mediaUrl: u }))} token={token} label="Görsel" maxSize={2400} />
+          </div>
+        ) : (
+          <input required type="url" placeholder="Video bağlantısı (YouTube, Vimeo veya .mp4)" value={form.mediaUrl} onChange={(e) => setForm({ ...form, mediaUrl: e.target.value })} className="input-field" />
+        )}
+        <div className="space-y-2">
+          <p className="text-xs text-white/40">Kapak görseli (isteğe bağlı)</p>
+          {form.thumbnailUrl && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={form.thumbnailUrl} alt="" className="max-h-32 w-full rounded-lg object-cover" />
+          )}
+          <ImageUpload value={form.thumbnailUrl} onChange={(u) => setForm((f) => ({ ...f, thumbnailUrl: u }))} token={token} label="Kapak" maxSize={1600} />
+        </div>
         <input type="number" placeholder="Sıra" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: e.target.value })} className="input-field" />
         {error && <p className="text-sm text-red-400">{error}</p>}
         <div className="flex gap-2">

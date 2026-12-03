@@ -22,6 +22,9 @@ const feedbackRoutes = require('./routes/feedback');
 const promoRoutes = require('./routes/promo');
 const portfolioRoutes = require('./routes/portfolio');
 const profileRoutes = require('./routes/profiles');
+const panelRoutes = require('./routes/panel');
+const panelAdminRoutes = require('./routes/panelAdmin');
+const imageRoutes = require('./routes/images');
 
 // SMTP/DB gibi dış servislerle konuşan kütüphaneler bazen promise reddi dışında,
 // bağlantı temizliği sırasında gecikmeli bir 'error' event'i de yayınlayabiliyor.
@@ -62,6 +65,8 @@ app.use(
   })
 );
 app.use(express.json({ limit: '100kb' }));
+// Görseller sayfalarda çok sayıda gösterildiği için genel API limitinin dışında tutulur.
+app.get('/api/images/:id', imageRoutes.serve);
 app.use('/api', apiLimiter);
 
 app.get('/health', (req, res) => res.json({ ok: true }));
@@ -89,6 +94,9 @@ app.use('/api/promo/validate', authLimiter);
 app.use('/api/promo', promoRoutes);
 app.use('/api/portfolio', portfolioRoutes);
 app.use('/api/profiles', profileRoutes);
+app.use('/api/panel', panelRoutes);
+app.use('/api/panel-admin', panelAdminRoutes);
+app.use('/api/images', imageRoutes);
 
 // Kurulu eklenti (Premiere Pro CEP paneli) bu uca file:// kökeninden erişir —
 // üstteki genel CORS politikası (sadece WEB_URL) burada geçerli olamaz. Bu uç

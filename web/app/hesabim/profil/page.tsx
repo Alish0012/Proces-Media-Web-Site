@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import ProfileAvatar from '@/components/ProfileAvatar';
+import ImageUpload from '@/components/ImageUpload';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { PublicProfile, Socials, socialPlatforms } from '@/lib/profiles';
@@ -73,13 +74,7 @@ export default function ProfileEditPage() {
         <form onSubmit={handleSubmit} className="card mt-10 max-w-2xl space-y-4 p-8">
           <div className="flex items-center gap-5">
             <ProfileAvatar name={name || user.name} url={avatarUrl || null} className="h-20 w-20 shrink-0 rounded-full" />
-            <input
-              type="url"
-              placeholder="Profil Fotoğrafı bağlantısı (https://...)"
-              value={avatarUrl}
-              onChange={(e) => setAvatarUrl(e.target.value)}
-              className="input-field"
-            />
+            <ImageUpload value={avatarUrl} onChange={setAvatarUrl} token={token} label="Fotoğraf" maxSize={600} />
           </div>
           <input required placeholder="Ad Soyad" value={name} onChange={(e) => setName(e.target.value)} className="input-field" />
           <input

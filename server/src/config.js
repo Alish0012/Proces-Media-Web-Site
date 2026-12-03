@@ -46,6 +46,15 @@ module.exports = {
     baseUrl: process.env.IYZICO_BASE_URL || 'https://sandbox-api.iyzipay.com',
   },
   downloadTokenTtlMinutes: Number(process.env.DOWNLOAD_TOKEN_TTL_MINUTES) || 10,
+  // Müşteri Paneli: dosyalar site sahibinin Google Drive'ına yüklenir (bkz. services/drive.js).
+  // Redirect URI, Google Cloud OAuth istemcisinde birebir tanımlı olmalı.
+  google: {
+    clientId: process.env.GOOGLE_CLIENT_ID,
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+    redirectUri:
+      process.env.GOOGLE_REDIRECT_URI ||
+      `${process.env.APP_URL || 'http://localhost:4000'}/api/panel-admin/drive/callback`,
+  },
   // Büyük ürün dosyaları (Railway volume'ünün 500MB sınırını aşan) Cloudflare R2'de
   // tutulur — file_path DB'de "r2:<prefix>" ise buradan, aksi halde local uploads/'tan
   // servis edilir (bkz. routes/downloads.js).

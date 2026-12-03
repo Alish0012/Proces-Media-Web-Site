@@ -12,6 +12,7 @@ const links = [
   { href: '/portfolyo', label: 'Portföy' },
   { href: '/hakkimizda', label: 'Hakkımızda' },
   { href: '/dilek-ve-oneri', label: 'İletişim' },
+  { href: '/panel', label: 'Müşteri Paneli' },
 ];
 
 const navText = 'text-xs uppercase tracking-[0.15em] text-white/70 transition hover:text-paper';
