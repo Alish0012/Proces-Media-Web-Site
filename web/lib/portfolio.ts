@@ -33,6 +33,14 @@ export function instagramEmbed(url: string): string | null {
   return `https://www.instagram.com/${kind}/${m[2]}/embed/captioned/`;
 }
 
+// Kart önizlemesi için açıklamasız gömme (yalnızca gönderinin ilk sayfası).
+export function instagramPreview(url: string): string | null {
+  const m = url.match(INSTAGRAM);
+  if (!m) return null;
+  const kind = m[1].toLowerCase() === 'reels' ? 'reel' : m[1].toLowerCase();
+  return `https://www.instagram.com/${kind}/${m[2]}/embed/`;
+}
+
 // Eski kayıtlarda Instagram bağlantısı "video" olarak girilmiş olabilir.
 export function effectiveType(item: Pick<PortfolioItem, 'media_type' | 'media_url'>): PortfolioMediaType {
   if (item.media_type !== 'gallery' && isInstagram(item.media_url)) return 'instagram';

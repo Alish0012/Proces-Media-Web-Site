@@ -10,9 +10,13 @@ import {
   effectiveType,
   embedUrl,
   instagramEmbed,
+  instagramPreview,
   itemThumb,
   portfolioCategories,
 } from '@/lib/portfolio';
+
+// Instagram gömme görünümünde görselin üstündeki profil satırının yüksekliği (px).
+const INSTAGRAM_HEADER = 54;
 
 function InstagramIcon({ className = '' }: { className?: string }) {
   return (
@@ -29,14 +33,28 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
   const thumb = itemThumb(item);
   return (
     <button onClick={onOpen} className="card group block text-left">
-      <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-black/40">
+      <div
+        className={`relative flex items-center justify-center overflow-hidden bg-black/40 ${
+          type === 'instagram' && !thumb ? 'aspect-[4/5]' : 'aspect-video'
+        }`}
+      >
         {thumb ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img src={thumb} alt={item.title} className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105" />
-        ) : type === 'instagram' ? (
-          <span className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f58529]/30 via-[#dd2a7b]/30 to-[#515bd4]/30">
-            <InstagramIcon className="h-10 w-10 text-white" />
-            <span className="text-xs uppercase tracking-[0.15em] text-white/70">Instagram gönderisi</span>
+        ) : type === 'instagram' && instagramPreview(item.media_url) ? (
+          // Kapak yüklenmediyse gönderinin ilk sayfası Instagram'ın kendi gömme görünümüyle
+          // gösterilir; üstteki profil satırı kırpılır, tıklamalar karta gider. Çerçeve yüksekliği
+          // karta eşit tutulur, yoksa Instagram içeriği dikeyde ortalayıp görseli kaydırıyor.
+          <span className="pointer-events-none absolute inset-0 overflow-hidden bg-white">
+            <iframe
+              src={instagramPreview(item.media_url)!}
+              title={item.title}
+              loading="lazy"
+              scrolling="no"
+              tabIndex={-1}
+              className="absolute left-0 w-full border-0"
+              style={{ top: -INSTAGRAM_HEADER, height: `calc(100% + ${INSTAGRAM_HEADER}px)` }}
+            />
           </span>
         ) : (
           <span className="text-4xl">🎬</span>
@@ -47,7 +65,7 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
         {type === 'gallery' && item.gallery.length > 1 && (
           <span className="absolute right-3 top-3 rounded-full bg-black/70 px-2.5 py-1 text-xs text-white">⧉ {item.gallery.length}</span>
         )}
-        {type === 'instagram' && thumb && (
+        {type === 'instagram' && (
           <span className="absolute right-3 top-3 rounded-full bg-black/70 p-1.5 text-white">
             <InstagramIcon className="h-4 w-4" />
           </span>
