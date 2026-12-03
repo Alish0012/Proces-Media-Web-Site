@@ -25,6 +25,7 @@ const profileRoutes = require('./routes/profiles');
 const panelRoutes = require('./routes/panel');
 const panelAdminRoutes = require('./routes/panelAdmin');
 const imageRoutes = require('./routes/images');
+const panelFileRoutes = require('./routes/panelFiles');
 
 // SMTP/DB gibi dış servislerle konuşan kütüphaneler bazen promise reddi dışında,
 // bağlantı temizliği sırasında gecikmeli bir 'error' event'i de yayınlayabiliyor.
@@ -67,6 +68,8 @@ app.use(
 app.use(express.json({ limit: '100kb' }));
 // Görseller sayfalarda çok sayıda gösterildiği için genel API limitinin dışında tutulur.
 app.get('/api/images/:id', imageRoutes.serve);
+// Video önizleme çok sayıda Range isteği atar; yetki imzalı token ile sağlanır.
+app.use('/api/panel-files', panelFileRoutes);
 app.use('/api', apiLimiter);
 
 app.get('/health', (req, res) => res.json({ ok: true }));

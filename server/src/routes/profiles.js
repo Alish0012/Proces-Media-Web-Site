@@ -97,6 +97,20 @@ router.get('/admin/users', admin, async (req, res, next) => {
   }
 });
 
+// Yönetici bir kullanıcının profilini (referans olmasa da) görür.
+router.get('/admin/users/:id', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT ${PUBLIC_FIELDS}, email, role, is_reference, created_at FROM users WHERE id = $1`,
+      [Number(req.params.id)]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+    res.json({ profile: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.put('/admin/users/:id', admin, async (req, res, next) => {
   try {
     const { role, isReference } = req.body;

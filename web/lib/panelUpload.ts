@@ -106,3 +106,11 @@ export function formatBytes(n: number) {
   }
   return `${v.toLocaleString('tr-TR', { maximumFractionDigits: v < 10 ? 1 : 0 })} ${units[i]}`;
 }
+
+// Tarayıcılar dosya seçicide kamera seçeneğini kapatmaya izin vermiyor. Kamerayla o an
+// çekilen dosyanın "son değiştirilme" zamanı şimdiki ana çok yakın olur; böyle dosyaları
+// reddederek yalnızca önceden kaydedilmiş (galeri/bilgisayar) dosyaların yüklenmesini sağlarız.
+export const CAMERA_MESSAGE = 'Kamerayla anında çekim yüklenemez. Lütfen galeriden veya bilgisayardan kayıtlı bir dosya seçin.';
+export function isCameraCapture(file: File) {
+  return file.lastModified > 0 && Date.now() - file.lastModified < 20_000;
+}

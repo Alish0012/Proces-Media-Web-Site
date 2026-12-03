@@ -5,7 +5,8 @@ import { useRouter } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
-import { formatBytes, uploadToPanel } from '@/lib/panelUpload';
+import { CAMERA_MESSAGE, formatBytes, isCameraCapture, uploadToPanel } from '@/lib/panelUpload';
+import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 
 type Me = {
   status: 'none' | 'pending' | 'approved' | 'rejected' | 'frozen';
@@ -15,7 +16,7 @@ type Me = {
   lastRequest: { note: string; status: string; created_at: string } | null;
 };
 type Folder = { id: number; name: string };
-type FileItem = { id: number; name: string; size_bytes: number; mime_type: string; created_at: string };
+type FileItem = PanelFile;
 type Items = { path: Folder[]; folders: Folder[]; files: FileItem[] };
 type Upload = { key: string; name: string; size: number; sent: number; error?: string; done?: boolean; abort: AbortController };
 
@@ -128,6 +129,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   const [items, setItems] = useState<Items | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
+  const [preview, setPreview] = useState<FileItem | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -180,7 +182,10 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   async function startUploads(files: FileList | File[]) {
     if (!token) return;
     const target = folderId;
-    const queue = Array.from(files).map((file) => ({
+    const all = Array.from(files);
+    const blocked = all.filter(isCameraCapture);
+    if (blocked.length) setError(CAMERA_MESSAGE);
+    const queue = all.filter((f) => !isCameraCapture(f)).map((file) => ({
       file,
       up: { key: `${Date.now()}-${Math.random()}`, name: file.name, size: file.size, sent: 0, abort: new AbortController() },
     }));
@@ -351,19 +356,28 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
           </div>
         ))}
         {items?.files.map((f) => (
-          <div key={f.id} className="group flex items-center justify-between rounded-xl px-4 py-3 hover:bg-white/5">
+          <div
+            key={f.id}
+            role="button"
+            tabIndex={0}
+            onClick={() => setPreview(f)}
+            onKeyDown={(e) => e.key === 'Enter' && setPreview(f)}
+            className="group flex cursor-pointer items-center justify-between gap-3 rounded-xl px-4 py-2.5 hover:bg-white/5"
+          >
             <span className="flex min-w-0 items-center gap-3">
-              <span className="text-xl">{f.mime_type.startsWith('video/') ? '🎬' : f.mime_type.startsWith('image/') ? '🖼️' : '📄'}</span>
+              <FileThumb file={f} />
               <span className="truncate text-white/80">{f.name}</span>
             </span>
-            <span className="flex shrink-0 items-center gap-4 text-sm">
+            <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
               <span className="text-white/40">{formatBytes(f.size_bytes)}</span>
               <span className="hidden text-white/30 sm:inline">{new Date(f.created_at).toLocaleDateString('tr-TR')}</span>
+              <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
               <button onClick={() => deleteFile(f)} className="text-white/40 opacity-60 hover:text-red-400 group-hover:opacity-100">Sil</button>
             </span>
           </div>
         ))}
       </div>
+      <PanelFilePreview file={preview} onClose={() => setPreview(null)} />
     </div>
   );
 }

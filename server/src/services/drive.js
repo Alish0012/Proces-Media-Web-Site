@@ -202,7 +202,25 @@ async function createResumableSession({ name, parentId, size, mimeType, origin }
   return location;
 }
 
+// Dosya içeriğini (isteğe bağlı Range ile) Drive'dan akış olarak getirir.
+async function download(id, { range, signal } = {}) {
+  return driveFetch(`${API}/files/${encodeURIComponent(id)}?alt=media`, {
+    headers: range ? { Range: range } : {},
+    signal,
+  });
+}
+
+// Drive'ın ürettiği küçük resim (görsel ve videolar için; Drive işleyene kadar olmayabilir).
+async function thumbnail(id, size = 480) {
+  const res = await driveFetch(`${API}/files/${encodeURIComponent(id)}?fields=thumbnailLink`);
+  const { thumbnailLink } = await res.json();
+  if (!thumbnailLink) return null;
+  return driveFetch(thumbnailLink.replace(/=s\d+$/, `=s${size}`));
+}
+
 module.exports = {
+  download,
+  thumbnail,
   isConfigured,
   authUrl,
   connect,

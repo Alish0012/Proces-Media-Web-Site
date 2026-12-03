@@ -2,6 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { API_URL, ApiError } from '@/lib/api';
+import { CAMERA_MESSAGE, isCameraCapture } from '@/lib/panelUpload';
 
 // Görseli tarayıcıda küçültüp (en uzun kenar maxSize px) WEBP/JPEG olarak sunucuya yükler.
 // GIF'ler animasyon bozulmasın diye olduğu gibi gönderilir.
@@ -59,6 +60,7 @@ export default function ImageUpload({
   async function pick(file?: File | null) {
     if (!file || !token) return;
     if (!file.type.startsWith('image/')) return setError('Lütfen bir görsel dosyası seçin.');
+    if (isCameraCapture(file)) return setError(CAMERA_MESSAGE);
     setError(null);
     setBusy(true);
     try {

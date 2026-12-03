@@ -4,9 +4,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { formatBytes } from '@/lib/panelUpload';
+import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
+import UserProfileModal from '@/components/UserProfileModal';
 
 type DriveStatus = { configured: boolean; connected: boolean; email: string | null };
-type Req = { id: number; note: string; created_at: string; name: string; email: string };
+type Req = { id: number; user_id: number; note: string; created_at: string; name: string; email: string };
 type Client = {
   user_id: number;
   name: string;
@@ -45,6 +47,8 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
   const [events, setEvents] = useState<Ev[]>([]);
   const [quota, setQuota] = useState<Record<number, string>>({});
   const [openClient, setOpenClient] = useState<number | null>(null);
+  const [profileId, setProfileId] = useState<number | null>(null);
+  const closeProfile = useCallback(() => setProfileId(null), []);
   const [error, setError] = useState<string | null>(null);
 
   const call = useCallback(
@@ -96,6 +100,7 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
 
   return (
     <div className="space-y-10">
+      <UserProfileModal userId={profileId} onClose={closeProfile} />
       {driveResult === 'ok' && <p className="text-sm text-green-400">Google Drive bağlandı.</p>}
       {driveResult === 'error' && <p className="text-sm text-red-400">Google Drive bağlanamadı, tekrar deneyin.</p>}
       {error && <p className="text-sm text-red-400">{error}</p>}
@@ -127,9 +132,9 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
           {requests.map((r) => (
             <div key={r.id} className="card flex flex-wrap items-center justify-between gap-4 p-5 text-sm">
               <div className="min-w-0">
-                <p className="font-semibold text-paper">
+                <button onClick={() => setProfileId(r.user_id)} className="text-left font-semibold text-paper hover:underline">
                   {r.name} <span className="font-normal text-white/40">{r.email}</span>
-                </p>
+                </button>
                 {r.note && <p className="mt-1 text-white/60">“{r.note}”</p>}
                 <p className="mt-1 text-xs text-white/30">{new Date(r.created_at).toLocaleString('tr-TR')}</p>
               </div>
@@ -161,9 +166,9 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
               <div key={c.user_id} className="card p-5 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="font-semibold text-paper">
+                    <button onClick={() => setProfileId(c.user_id)} className="text-left font-semibold text-paper hover:underline">
                       {c.name} <span className="font-normal text-white/40">{c.email}</span>
-                    </p>
+                    </button>
                     <p className="mt-1 text-white/50">
                       <span className={c.status === 'approved' ? 'text-green-400' : 'text-yellow-300/80'}>
                         {statusLabel[c.status]}
@@ -174,8 +179,9 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-3 text-white/60">
-                    <button onClick={() => setOpenClient(openClient === c.user_id ? null : c.user_id)} className="hover:text-white">
-                      {openClient === c.user_id ? 'Dosyaları gizle' : 'Dosyalar'}
+                    <button onClick={() => setProfileId(c.user_id)} className="hover:text-white">Profil</button>
+                    <button onClick={() => setOpenClient(openClient === c.user_id ? null : c.user_id)} className="font-semibold text-paper hover:text-white">
+                      {openClient === c.user_id ? 'Dosyaları gizle' : `Dosyalar (${c.file_count})`}
                     </button>
                     {c.status === 'approved' && (
                       <button onClick={() => update(c, { uploadEnabled: !c.upload_enabled })} className="hover:text-white">
@@ -232,11 +238,13 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
 }
 
 type TreeFolder = { id: number; parent_id: number | null; name: string };
-type TreeFile = { id: number; folder_id: number | null; name: string; size_bytes: number };
+type TreeFile = PanelFile & { folder_id: number | null };
 
 function ClientTree({ userId }: { userId: number }) {
   const { token } = useAuth();
   const [data, setData] = useState<{ folders: TreeFolder[]; files: TreeFile[] } | null>(null);
+  const [preview, setPreview] = useState<TreeFile | null>(null);
+  const closePreview = useCallback(() => setPreview(null), []);
 
   useEffect(() => {
     apiFetch<{ folders: TreeFolder[]; files: TreeFile[] }>(`/api/panel-admin/clients/${userId}/items`, { token })
@@ -247,26 +255,44 @@ function ClientTree({ userId }: { userId: number }) {
   if (!data) return <p className="mt-4 text-white/40">Yükleniyor...</p>;
   if (!data.folders.length && !data.files.length) return <p className="mt-4 text-white/40">Dosya yok.</p>;
 
-  const render = (parent: number | null, depth: number): React.ReactNode => (
-    <>
-      {data.folders
-        .filter((f) => f.parent_id === parent)
-        .map((f) => (
-          <div key={`d${f.id}`}>
-            <p style={{ paddingLeft: depth * 18 }} className="py-1 text-paper">📁 {f.name}</p>
-            {render(f.id, depth + 1)}
+  const render = (parent: number | null, depth: number): React.ReactNode => {
+    const files = data.files.filter((f) => f.folder_id === parent);
+    return (
+      <>
+        {files.length > 0 && (
+          <div style={{ paddingLeft: depth * 18 }} className="grid grid-cols-2 gap-3 py-2 sm:grid-cols-3 lg:grid-cols-4">
+            {files.map((f) => (
+              <div key={`f${f.id}`} className="group overflow-hidden rounded-xl bg-white/[0.04]">
+                <button onClick={() => setPreview(f)} className="block w-full" title="Önizle">
+                  <FileThumb file={f} className="aspect-video w-full !rounded-none" />
+                </button>
+                <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <span className="min-w-0">
+                    <span className="block truncate text-white/80">{f.name}</span>
+                    <span className="text-white/30">{formatBytes(f.size_bytes)}</span>
+                  </span>
+                  <a href={f.download_url} className="shrink-0 text-white/60 hover:text-white">İndir</a>
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      {data.files
-        .filter((f) => f.folder_id === parent)
-        .map((f) => (
-          <p key={`f${f.id}`} style={{ paddingLeft: depth * 18 }} className="flex justify-between gap-4 py-1 text-white/60">
-            <span className="truncate">{f.name}</span>
-            <span className="shrink-0 text-white/30">{formatBytes(f.size_bytes)}</span>
-          </p>
-        ))}
-    </>
-  );
+        )}
+        {data.folders
+          .filter((f) => f.parent_id === parent)
+          .map((f) => (
+            <div key={`d${f.id}`}>
+              <p style={{ paddingLeft: depth * 18 }} className="py-1 text-paper">📁 {f.name}</p>
+              {render(f.id, depth + 1)}
+            </div>
+          ))}
+      </>
+    );
+  };
 
-  return <div className="mt-4 rounded-xl bg-white/[0.03] p-4">{render(null, 0)}</div>;
+  return (
+    <div className="mt-4 rounded-xl bg-white/[0.03] p-4">
+      {render(null, 0)}
+      <PanelFilePreview file={preview} onClose={closePreview} />
+    </div>
+  );
 }

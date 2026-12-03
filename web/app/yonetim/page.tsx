@@ -8,6 +8,7 @@ import { apiFetch, ApiError } from '@/lib/api';
 import { PortfolioItem, portfolioCategories } from '@/lib/portfolio';
 import PanelAdmin from '@/components/PanelAdmin';
 import ImageUpload from '@/components/ImageUpload';
+import UserProfileModal from '@/components/UserProfileModal';
 
 type Tab = 'codes' | 'portfolio' | 'users' | 'admins' | 'panel';
 
@@ -335,6 +336,8 @@ function UsersAdmin() {
   const { call, error } = useApi();
   const [q, setQ] = useState('');
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [profileId, setProfileId] = useState<number | null>(null);
+  const closeProfile = useCallback(() => setProfileId(null), []);
 
   const search = useCallback(async (term: string) => {
     const d = await call<{ users: AdminUser[] }>(`/api/profiles/admin/users?q=${encodeURIComponent(term)}`);
@@ -360,13 +363,14 @@ function UsersAdmin() {
         <button className="btn-noir !px-5 !py-2.5">Ara</button>
       </form>
       {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
+      <UserProfileModal userId={profileId} onClose={closeProfile} />
       <div className="mt-6 space-y-3">
         {users.map((u) => (
           <div key={u.id} className="card flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
-            <div className="min-w-0">
-              <p className="font-semibold text-paper">{u.name}</p>
+            <button onClick={() => setProfileId(u.id)} className="min-w-0 text-left" title="Profili gör">
+              <p className="font-semibold text-paper hover:underline">{u.name}</p>
               <p className="truncate text-white/50">{u.email}</p>
-            </div>
+            </button>
             <div className="flex items-center gap-4">
               {isAdminRole(u.role) ? (
                 <span className="text-white/60">{roleLabel[u.role]}</span>

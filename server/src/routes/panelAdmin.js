@@ -6,6 +6,7 @@ const config = require('../config');
 const { requireRole } = require('../middleware/auth');
 const drive = require('../services/drive');
 const mailer = require('../services/mailer');
+const links = require('../services/panelLinks');
 
 const router = express.Router();
 const admin = requireRole('admin');
@@ -200,7 +201,7 @@ router.get('/clients/:userId/items', admin, async (req, res, next) => {
     ]);
     res.json({
       folders: folders.rows,
-      files: files.rows.map((f) => ({ ...f, size_bytes: Number(f.size_bytes) })),
+      files: files.rows.map(links.withLinks),
     });
   } catch (err) {
     next(err);
