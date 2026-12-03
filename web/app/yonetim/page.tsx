@@ -1,11 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
-import { PortfolioItem, portfolioCategories } from '@/lib/portfolio';
+import { PortfolioItem, effectiveType, isInstagram, mediaTypeLabel, portfolioCategories } from '@/lib/portfolio';
+import { uploadImage } from '@/components/ImageUpload';
+import { CAMERA_MESSAGE, isCameraCapture } from '@/lib/panelUpload';
 import PanelAdmin from '@/components/PanelAdmin';
 import ImageUpload from '@/components/ImageUpload';
 import UserProfileModal from '@/components/UserProfileModal';
@@ -219,7 +221,92 @@ function CodesAdmin() {
   );
 }
 
-const emptyItem = { category: 'video', title: '', description: '', mediaType: 'video', mediaUrl: '', thumbnailUrl: '', sortOrder: '0' };
+const emptyItem = {
+  category: 'video',
+  title: '',
+  description: '',
+  mediaType: 'video',
+  mediaUrl: '',
+  thumbnailUrl: '',
+  sortOrder: '0',
+  gallery: [] as string[],
+};
+
+// Kategori seçilince en olası medya türü önerilir (tasarımlar görsel, video edit video).
+const defaultType = (category: string) => (category === 'video' ? 'video' : 'gallery');
+
+// Kaydırmalı post için çoklu görsel: sırala, sil, ekle.
+function GalleryEditor({ images, onChange, token }: { images: string[]; onChange: (v: string[]) => void; token: string | null }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function add(files: FileList | null) {
+    if (!files || !token) return;
+    setErr(null);
+    setBusy(true);
+    const added: string[] = [];
+    for (const f of Array.from(files)) {
+      if (!f.type.startsWith('image/')) continue;
+      if (isCameraCapture(f)) {
+        setErr(CAMERA_MESSAGE);
+        continue;
+      }
+      try {
+        added.push(await uploadImage(f, token, 2000));
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : 'Görsel yüklenemedi.');
+      }
+    }
+    onChange([...images, ...added].slice(0, 20));
+    setBusy(false);
+    if (input.current) input.current.value = '';
+  }
+
+  const move = (i: number, d: number) => {
+    const next = [...images];
+    const j = i + d;
+    if (j < 0 || j >= next.length) return;
+    [next[i], next[j]] = [next[j], next[i]];
+    onChange(next);
+  };
+
+  return (
+    <div
+      className="space-y-2"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        add(e.dataTransfer.files);
+      }}
+    >
+      {images.length > 0 && (
+        <div className="grid grid-cols-3 gap-2">
+          {images.map((src, i) => (
+            <div key={src + i} className="group relative aspect-square overflow-hidden rounded-lg bg-black/40">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={src} alt="" className="h-full w-full object-cover" />
+              <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 text-[10px] text-white">{i + 1}</span>
+              <div className="absolute inset-x-0 bottom-0 flex justify-between bg-black/70 px-1 text-xs text-white opacity-0 transition group-hover:opacity-100">
+                <button type="button" onClick={() => move(i, -1)} aria-label="Sola">‹</button>
+                <button type="button" onClick={() => onChange(images.filter((_, k) => k !== i))} className="hover:text-red-400">Sil</button>
+                <button type="button" onClick={() => move(i, 1)} aria-label="Sağa">›</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-dashed border-white/15 px-4 py-3 text-sm">
+        <button type="button" disabled={busy || !token} onClick={() => input.current?.click()} className="btn-noir-outline !px-4 !py-2 disabled:opacity-50">
+          {busy ? 'Yükleniyor...' : images.length ? 'Görsel ekle' : 'Görselleri yükle'}
+        </button>
+        <span className="text-white/40">Birden fazla seçebilir veya sürükleyebilirsiniz</span>
+        <input ref={input} type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={(e) => add(e.target.files)} />
+      </div>
+      {err && <p className="text-sm text-red-400">{err}</p>}
+    </div>
+  );
+}
 
 function PortfolioAdmin() {
   const { call, error } = useApi();
@@ -255,7 +342,15 @@ function PortfolioAdmin() {
     <div className="grid gap-8 lg:grid-cols-[360px_1fr]">
       <form onSubmit={save} className="card h-fit space-y-3 p-6">
         <p className="font-display font-semibold text-paper">{editId ? 'İçeriği Düzenle' : 'Yeni İçerik'}</p>
-        <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="input-field">
+        <select
+          value={form.category}
+          onChange={(e) => {
+            const category = e.target.value;
+            // Henüz medya eklenmediyse türü kategoriye göre öner.
+            setForm((f) => (f.mediaUrl || f.gallery.length ? { ...f, category } : { ...f, category, mediaType: defaultType(category) }));
+          }}
+          className="input-field"
+        >
           {portfolioCategories.map((c) => (
             <option key={c.value} value={c.value} className="bg-surface">{c.label}</option>
           ))}
@@ -263,10 +358,15 @@ function PortfolioAdmin() {
         <input required placeholder="Başlık" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="input-field" />
         <textarea rows={3} placeholder="Açıklama" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className="input-field resize-none" />
         <select value={form.mediaType} onChange={(e) => setForm({ ...form, mediaType: e.target.value })} className="input-field">
+          <option value="gallery" className="bg-surface">Kaydırmalı görseller (1 veya daha fazla)</option>
+          <option value="instagram" className="bg-surface">Instagram gönderisi / Reels bağlantısı</option>
           <option value="video" className="bg-surface">Video (YouTube, Vimeo veya .mp4)</option>
-          <option value="image" className="bg-surface">Görsel</option>
+          <option value="image" className="bg-surface">Tek görsel</option>
         </select>
-        {form.mediaType === 'image' ? (
+        {form.mediaType === 'gallery' && (
+          <GalleryEditor images={form.gallery} onChange={(g) => setForm((f) => ({ ...f, gallery: g }))} token={token} />
+        )}
+        {form.mediaType === 'image' && (
           <div className="space-y-2">
             {form.mediaUrl && (
               // eslint-disable-next-line @next/next/no-img-element
@@ -274,8 +374,23 @@ function PortfolioAdmin() {
             )}
             <ImageUpload value={form.mediaUrl} onChange={(u) => setForm((f) => ({ ...f, mediaUrl: u }))} token={token} label="Görsel" maxSize={2400} />
           </div>
-        ) : (
-          <input required type="url" placeholder="Video bağlantısı (YouTube, Vimeo veya .mp4)" value={form.mediaUrl} onChange={(e) => setForm({ ...form, mediaUrl: e.target.value })} className="input-field" />
+        )}
+        {(form.mediaType === 'video' || form.mediaType === 'instagram') && (
+          <input
+            required
+            type="url"
+            placeholder={form.mediaType === 'instagram' ? 'https://www.instagram.com/p/...' : 'Video bağlantısı (YouTube, Vimeo veya .mp4)'}
+            value={form.mediaUrl}
+            onChange={(e) => {
+              const v = e.target.value;
+              // Instagram bağlantısı yapıştırılırsa türü otomatik Instagram yap.
+              setForm((f) => ({ ...f, mediaUrl: v, mediaType: isInstagram(v) ? 'instagram' : f.mediaType }));
+            }}
+            className="input-field"
+          />
+        )}
+        {form.mediaType === 'instagram' && (
+          <p className="text-xs text-white/40">Kaydırmalı post ziyaretçiye Instagram görünümüyle, kaydırılabilir şekilde açılır. Kartta güzel görünmesi için aşağıdan kapak ekleyin.</p>
         )}
         <div className="space-y-2">
           <p className="text-xs text-white/40">Kapak görseli (isteğe bağlı)</p>
@@ -285,6 +400,7 @@ function PortfolioAdmin() {
           )}
           <ImageUpload value={form.thumbnailUrl} onChange={(u) => setForm((f) => ({ ...f, thumbnailUrl: u }))} token={token} label="Kapak" maxSize={1600} />
         </div>
+        <p className="text-xs text-white/40">Sıra (küçük sayı önce gösterilir)</p>
         <input type="number" placeholder="Sıra" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: e.target.value })} className="input-field" />
         {error && <p className="text-sm text-red-400">{error}</p>}
         <div className="flex gap-2">
@@ -302,7 +418,8 @@ function PortfolioAdmin() {
             <div className="min-w-0">
               <p className="font-semibold text-paper">{i.title}</p>
               <p className="truncate text-white/50">
-                {portfolioCategories.find((c) => c.value === i.category)?.label} · {i.media_type === 'video' ? 'Video' : 'Görsel'}
+                {portfolioCategories.find((c) => c.value === i.category)?.label} · {mediaTypeLabel[effectiveType(i)]}
+                {i.media_type === 'gallery' && ` (${i.gallery.length})`}
               </p>
             </div>
             <div className="flex gap-3">
@@ -313,11 +430,13 @@ function PortfolioAdmin() {
                     category: i.category,
                     title: i.title,
                     description: i.description,
-                    mediaType: i.media_type,
+                    mediaType: effectiveType(i),
                     mediaUrl: i.media_url,
                     thumbnailUrl: i.thumbnail_url || '',
                     sortOrder: String(i.sort_order),
+                    gallery: i.gallery || [],
                   });
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="text-white/60 hover:text-white"
               >
