@@ -1,9 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
-import { formatBytes } from '@/lib/panelUpload';
+import { formatBytes, uploadDelivery } from '@/lib/panelUpload';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 import UserProfileModal from '@/components/UserProfileModal';
 import { PANEL_REQUESTS_EVENT } from '@/components/AdminNotifier';
@@ -19,6 +19,7 @@ type Client = {
   quota_bytes: number;
   used_bytes: number;
   file_count: number;
+  delivery_count: number;
 };
 type Ev = { id: number; kind: string; detail: string; created_at: string; name: string | null };
 
@@ -38,6 +39,8 @@ const eventText: Record<string, (d: string) => string> = {
   upload: (d) => `yükledi: ${d}`,
   delete_file: (d) => `sildi: ${d}`,
   delete_folder: (d) => `klasör sildi: ${d}`,
+  delivery: (d) => `için teslim yüklendi: ${d}`,
+  delete_delivery: (d) => `teslim dosyası kaldırıldı: ${d}`,
 };
 
 // compact: menüdeki Müşteri Paneli sayfası için yalnızca müşteri listesi.
@@ -48,7 +51,7 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
   const [clients, setClients] = useState<Client[]>([]);
   const [events, setEvents] = useState<Ev[]>([]);
   const [quota, setQuota] = useState<Record<number, string>>({});
-  const [openClient, setOpenClient] = useState<number | null>(null);
+  const [openClient, setOpenClient] = useState<{ id: number; focus: 'files' | 'delivery' } | null>(null);
   const [profileId, setProfileId] = useState<number | null>(null);
   const closeProfile = useCallback(() => setProfileId(null), []);
   const [error, setError] = useState<string | null>(null);
@@ -196,8 +199,17 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
                   </div>
                   <div className="flex flex-wrap gap-3 text-white/60">
                     <button onClick={() => setProfileId(c.user_id)} className="hover:text-white">Profil</button>
-                    <button onClick={() => setOpenClient(openClient === c.user_id ? null : c.user_id)} className="font-semibold text-paper hover:text-white">
-                      {openClient === c.user_id ? 'Dosyaları gizle' : `Dosyalar (${c.file_count})`}
+                    <button
+                      onClick={() => setOpenClient(openClient?.id === c.user_id && openClient.focus === 'files' ? null : { id: c.user_id, focus: 'files' })}
+                      className="font-semibold text-paper hover:text-white"
+                    >
+                      {openClient?.id === c.user_id ? 'Dosyaları gizle' : `Dosyalar (${c.file_count})`}
+                    </button>
+                    <button
+                      onClick={() => setOpenClient({ id: c.user_id, focus: 'delivery' })}
+                      className="font-semibold text-accent-400 hover:text-accent-300"
+                    >
+                      Teslim videosu{c.delivery_count ? ` (${c.delivery_count})` : ''}
                     </button>
                     {c.status === 'approved' && (
                       <button onClick={() => update(c, { uploadEnabled: !c.upload_enabled })} className="hover:text-white">
@@ -228,7 +240,9 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
                 <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
                   <div className={`h-full ${pct > 90 ? 'bg-red-500' : 'bg-accent-500'}`} style={{ width: `${pct}%` }} />
                 </div>
-                {openClient === c.user_id && <ClientTree userId={c.user_id} />}
+                {openClient?.id === c.user_id && (
+                  <ClientFiles userId={c.user_id} focus={openClient.focus} onChange={load} />
+                )}
               </div>
             );
           })}
@@ -257,21 +271,85 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
 
 type TreeFolder = { id: number; parent_id: number | null; name: string };
 type TreeFile = PanelFile & { folder_id: number | null };
+type Up = { key: string; name: string; size: number; sent: number; error?: string; done?: boolean; abort: AbortController };
 
-function ClientTree({ userId }: { userId: number }) {
+// Bir müşterinin dosyaları iki bölüm halinde: müşterinin yükledikleri ve bizim teslim ettiklerimiz.
+function ClientFiles({ userId, focus, onChange }: { userId: number; focus: 'files' | 'delivery'; onChange: () => void }) {
   const { token } = useAuth();
-  const [data, setData] = useState<{ folders: TreeFolder[]; files: TreeFile[] } | null>(null);
+  const [data, setData] = useState<{ folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[] } | null>(null);
   const [preview, setPreview] = useState<TreeFile | null>(null);
+  const [ups, setUps] = useState<Up[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const deliveryRef = useRef<HTMLDivElement>(null);
   const closePreview = useCallback(() => setPreview(null), []);
 
-  useEffect(() => {
-    apiFetch<{ folders: TreeFolder[]; files: TreeFile[] }>(`/api/panel-admin/clients/${userId}/items`, { token })
+  const load = useCallback(() => {
+    apiFetch<{ folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[] }>(`/api/panel-admin/clients/${userId}/items`, { token })
       .then(setData)
-      .catch(() => setData({ folders: [], files: [] }));
+      .catch(() => setData({ folders: [], files: [], deliveries: [] }));
   }, [userId, token]);
+  useEffect(load, [load]);
+
+  useEffect(() => {
+    if (focus === 'delivery' && data) deliveryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [focus, data]);
+
+  const patch = (key: string, p: Partial<Up>) => setUps((l) => l.map((u) => (u.key === key ? { ...u, ...p } : u)));
+
+  async function send(files: FileList | null) {
+    if (!files?.length || !token) return;
+    setErr(null);
+    const queue = Array.from(files).map((file) => ({
+      file,
+      up: { key: `${Date.now()}-${Math.random()}`, name: file.name, size: file.size, sent: 0, abort: new AbortController() },
+    }));
+    setUps((l) => [...l, ...queue.map((q) => q.up)]);
+    for (const { file, up } of queue) {
+      try {
+        await uploadDelivery(file, userId, token, (sent) => patch(up.key, { sent }), up.abort.signal);
+        patch(up.key, { done: true, sent: file.size });
+      } catch (e) {
+        patch(up.key, { error: (e as Error).name === 'AbortError' ? 'İptal edildi' : e instanceof ApiError ? e.message : (e as Error).message });
+      }
+      load();
+      onChange();
+    }
+    if (input.current) input.current.value = '';
+  }
+
+  async function removeDelivery(f: TreeFile) {
+    if (!confirm(`"${f.name}" teslim dosyası kaldırılsın mı? Müşteri artık göremez.`)) return;
+    try {
+      await apiFetch(`/api/panel-admin/deliveries/${f.id}`, { method: 'DELETE', token });
+      load();
+      onChange();
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : 'Silinemedi.');
+    }
+  }
 
   if (!data) return <p className="mt-4 text-white/40">Yükleniyor...</p>;
-  if (!data.folders.length && !data.files.length) return <p className="mt-4 text-white/40">Dosya yok.</p>;
+
+  const tile = (f: TreeFile, extra?: React.ReactNode) => (
+    <div key={`f${f.id}`} className="group overflow-hidden rounded-xl bg-white/[0.04]">
+      <button onClick={() => setPreview(f)} className="block w-full" title="Önizle">
+        <FileThumb file={f} className="aspect-video w-full !rounded-none" />
+      </button>
+      <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+        <span className="min-w-0">
+          <span className="block truncate text-white/80">{f.name}</span>
+          <span className="text-white/30">
+            {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
+          </span>
+        </span>
+        <span className="flex shrink-0 gap-2">
+          <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
+          {extra}
+        </span>
+      </div>
+    </div>
+  );
 
   const render = (parent: number | null, depth: number): React.ReactNode => {
     const files = data.files.filter((f) => f.folder_id === parent);
@@ -279,20 +357,7 @@ function ClientTree({ userId }: { userId: number }) {
       <>
         {files.length > 0 && (
           <div style={{ paddingLeft: depth * 18 }} className="grid grid-cols-2 gap-3 py-2 sm:grid-cols-3 lg:grid-cols-4">
-            {files.map((f) => (
-              <div key={`f${f.id}`} className="group overflow-hidden rounded-xl bg-white/[0.04]">
-                <button onClick={() => setPreview(f)} className="block w-full" title="Önizle">
-                  <FileThumb file={f} className="aspect-video w-full !rounded-none" />
-                </button>
-                <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <span className="min-w-0">
-                    <span className="block truncate text-white/80">{f.name}</span>
-                    <span className="text-white/30">{formatBytes(f.size_bytes)}</span>
-                  </span>
-                  <a href={f.download_url} className="shrink-0 text-white/60 hover:text-white">İndir</a>
-                </div>
-              </div>
-            ))}
+            {files.map((f) => tile(f))}
           </div>
         )}
         {data.folders
@@ -308,8 +373,57 @@ function ClientTree({ userId }: { userId: number }) {
   };
 
   return (
-    <div className="mt-4 rounded-xl bg-white/[0.03] p-4">
-      {render(null, 0)}
+    <div className="mt-4 space-y-4">
+      <div className="rounded-xl bg-white/[0.03] p-4">
+        <p className="mb-2 font-semibold text-paper">Müşterinin yükledikleri ({data.files.length})</p>
+        {!data.folders.length && !data.files.length ? <p className="text-white/40">Henüz dosya yüklemedi.</p> : render(null, 0)}
+      </div>
+
+      <div ref={deliveryRef} className={`rounded-xl border p-4 ${focus === 'delivery' ? 'border-accent-500/50 bg-accent-500/[0.04]' : 'border-white/10 bg-white/[0.03]'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="font-semibold text-paper">Teslim edilenler ({data.deliveries.length})</p>
+          <button onClick={() => input.current?.click()} className="btn-noir !px-4 !py-2 text-sm">Teslim videosu yükle</button>
+          <input ref={input} type="file" multiple hidden onChange={(e) => send(e.target.files)} />
+        </div>
+        <p className="mt-1 text-xs text-white/40">Buraya yüklediğiniz dosyaları müşteri panelinde &quot;Teslim edilenler&quot; bölümünde izleyip indirebilir ve e-posta ile haberdar edilir. Müşterinin kotasından düşmez.</p>
+        {ups.filter((u) => !u.done).length > 0 && (
+          <div className="mt-3 space-y-2">
+            {ups
+              .filter((u) => !u.done)
+              .map((u) => (
+                <div key={u.key} className="text-xs">
+                  <div className="flex justify-between gap-3">
+                    <span className="truncate text-white/70">{u.name}</span>
+                    <span className={u.error ? 'text-red-400' : 'text-white/40'}>
+                      {u.error || `%${Math.floor((u.sent / u.size) * 100)}`}
+                      {!u.error && (
+                        <button onClick={() => u.abort.abort()} className="ml-3 text-white/40 hover:text-red-400">İptal</button>
+                      )}
+                    </span>
+                  </div>
+                  {!u.error && (
+                    <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
+                      <div className="h-full bg-accent-500 transition-all" style={{ width: `${(u.sent / u.size) * 100}%` }} />
+                    </div>
+                  )}
+                </div>
+              ))}
+          </div>
+        )}
+        {err && <p className="mt-2 text-sm text-red-400">{err}</p>}
+        {data.deliveries.length === 0 ? (
+          <p className="mt-3 text-white/40">Henüz teslim edilen dosya yok.</p>
+        ) : (
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+            {data.deliveries.map((f) =>
+              tile(
+                f,
+                <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>
+              )
+            )}
+          </div>
+        )}
+      </div>
       <PanelFilePreview file={preview} onClose={closePreview} />
     </div>
   );

@@ -15,7 +15,7 @@ router.use(requireAuth);
 // Yarım kalan yükleme oturumları Google'da ~1 hafta geçerli; o süre boyunca kotadan rezerve edilir.
 const USAGE_SQL = `
   SELECT COALESCE(SUM(size_bytes), 0)::bigint AS used FROM panel_files
-  WHERE user_id = $1 AND deleted_at IS NULL
+  WHERE user_id = $1 AND deleted_at IS NULL AND kind = 'upload'
     AND (status = 'ready' OR created_at > now() - interval '7 days')`;
 
 const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 200);
@@ -132,6 +132,7 @@ router.get('/items', requireApproved(), async (req, res, next) => {
       db.query(
         `SELECT id, name, size_bytes, mime_type, created_at FROM panel_files
          WHERE user_id = $1 AND folder_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL AND status = 'ready'
+           AND kind = 'upload'
          ORDER BY created_at DESC`,
         [req.user.id, folder.id]
       ),
@@ -153,6 +154,23 @@ router.get('/items', requireApproved(), async (req, res, next) => {
       folders: folders.rows,
       files: files.rows.map(links.withLinks),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Yöneticinin müşteriye teslim ettiği dosyalar (müşteri yalnızca görür/indirir).
+router.get('/deliveries', async (req, res, next) => {
+  try {
+    const client = await getClient(req.user.id);
+    if (!client || client.status === 'pending' || client.status === 'rejected') return res.json({ files: [] });
+    const { rows } = await db.query(
+      `SELECT id, name, size_bytes, mime_type, created_at FROM panel_files
+       WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
+       ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ files: rows.map(links.withLinks) });
   } catch (err) {
     next(err);
   }
@@ -255,7 +273,7 @@ router.post('/uploads/:id/complete', requireApproved(), async (req, res, next) =
     const { rows } = await db.query(
       `SELECT f.*, COALESCE(pf.drive_folder_id, $3) AS parent_drive_id
        FROM panel_files f LEFT JOIN panel_folders pf ON pf.id = f.folder_id
-       WHERE f.id = $1 AND f.user_id = $2 AND f.status = 'uploading' AND f.deleted_at IS NULL`,
+       WHERE f.id = $1 AND f.user_id = $2 AND f.status = 'uploading' AND f.deleted_at IS NULL AND f.kind = 'upload'`,
       [Number(req.params.id), req.user.id, req.client.drive_folder_id]
     );
     const row = rows[0];
@@ -286,7 +304,7 @@ router.post('/uploads/:id/complete', requireApproved(), async (req, res, next) =
 router.delete('/uploads/:id', async (req, res, next) => {
   try {
     await db.query(
-      `DELETE FROM panel_files WHERE id = $1 AND user_id = $2 AND status = 'uploading'`,
+      `DELETE FROM panel_files WHERE id = $1 AND user_id = $2 AND status = 'uploading' AND kind = 'upload'`,
       [Number(req.params.id), req.user.id]
     );
     res.json({ ok: true });
@@ -299,7 +317,7 @@ router.delete('/files/:id', requireApproved(), async (req, res, next) => {
   try {
     const { rows } = await db.query(
       `SELECT id, name, drive_file_id FROM panel_files
-       WHERE id = $1 AND user_id = $2 AND status = 'ready' AND deleted_at IS NULL`,
+       WHERE id = $1 AND user_id = $2 AND status = 'ready' AND deleted_at IS NULL AND kind = 'upload'`,
       [Number(req.params.id), req.user.id]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Dosya bulunamadı.' });

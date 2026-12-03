@@ -66,7 +66,7 @@ export default function ClientPanelPage() {
         <h1 className="font-display mt-4 text-4xl font-semibold sm:text-5xl">Dosyalarım</h1>
         <div className="mt-10">
           {me.status === 'approved' ? (
-            <FileManager me={me} onChange={loadMe} />
+            <ClientTabs me={me} onChange={loadMe} />
           ) : (
             <AccessGate me={me} onChange={loadMe} />
           )}
@@ -396,6 +396,73 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
         ))}
       </div>
       <PanelFilePreview file={preview} onClose={() => setPreview(null)} />
+    </div>
+  );
+}
+
+// Onaylı müşteri: kendi yükledikleri ve Proces Media'nın teslim ettikleri iki ayrı sekmede.
+function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
+  const { token } = useAuth();
+  const [tab, setTab] = useState<'uploads' | 'deliveries'>('uploads');
+  const [deliveries, setDeliveries] = useState<PanelFile[] | null>(null);
+  const [preview, setPreview] = useState<PanelFile | null>(null);
+  const closePreview = useCallback(() => setPreview(null), []);
+
+  useEffect(() => {
+    if (!token) return;
+    apiFetch<{ files: PanelFile[] }>('/api/panel/deliveries', { token })
+      .then((d) => {
+        setDeliveries(d.files);
+        // Yeni teslim varsa doğrudan o sekmeyi aç.
+        if (d.files.length && new URLSearchParams(window.location.search).get('tab') === 'teslim') setTab('deliveries');
+      })
+      .catch(() => setDeliveries([]));
+  }, [token]);
+
+  const tabBtn = (active: boolean) =>
+    `rounded-full border px-5 py-2 text-sm transition ${
+      active ? 'border-accent-500 bg-accent-500/15 text-white' : 'border-white/15 text-white/60 hover:border-white/30'
+    }`;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap gap-2">
+        <button onClick={() => setTab('uploads')} className={tabBtn(tab === 'uploads')}>Yüklediklerim</button>
+        <button onClick={() => setTab('deliveries')} className={tabBtn(tab === 'deliveries')}>
+          Teslim edilenler{deliveries?.length ? ` (${deliveries.length})` : ''}
+        </button>
+      </div>
+      {tab === 'uploads' ? (
+        <FileManager me={me} onChange={onChange} />
+      ) : (
+        <div className="card min-h-[240px] p-4">
+          {deliveries === null && <p className="p-6 text-white/40">Yükleniyor...</p>}
+          {deliveries?.length === 0 && (
+            <p className="p-10 text-center text-white/40">Projeniz tamamlandığında teslim dosyalarınız burada görünecek.</p>
+          )}
+          {!!deliveries?.length && (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {deliveries.map((f) => (
+                <div key={f.id} className="overflow-hidden rounded-xl bg-white/[0.04]">
+                  <button onClick={() => setPreview(f)} className="block w-full" title="İzle">
+                    <FileThumb file={f} className="aspect-video w-full !rounded-none" />
+                  </button>
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
+                    <span className="min-w-0">
+                      <span className="block truncate text-paper">{f.name}</span>
+                      <span className="text-xs text-white/40">
+                        {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
+                      </span>
+                    </span>
+                    <a href={f.download_url} className="btn-noir shrink-0 !px-4 !py-2 text-xs">İndir</a>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      <PanelFilePreview file={preview} onClose={closePreview} />
     </div>
   );
 }

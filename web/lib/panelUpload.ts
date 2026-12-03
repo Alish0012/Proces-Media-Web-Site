@@ -37,12 +37,62 @@ export async function uploadToPanel(
   onProgress: (sent: number) => void,
   signal?: AbortSignal
 ) {
-  const { uploadId, uploadUrl } = await apiFetch<{ uploadId: number; uploadUrl: string }>('/api/panel/uploads', {
+  return uploadResumable({
+    file,
+    token,
+    onProgress,
+    signal,
+    startPath: '/api/panel/uploads',
+    startBody: { folderId },
+    completePath: (id) => `/api/panel/uploads/${id}/complete`,
+    cancelPath: (id) => `/api/panel/uploads/${id}`,
+  });
+}
+
+// Yönetici: müşteriye teslim dosyası yükler (müşterinin "Teslim edilenler" bölümüne).
+export async function uploadDelivery(
+  file: File,
+  userId: number,
+  token: string,
+  onProgress: (sent: number) => void,
+  signal?: AbortSignal
+) {
+  return uploadResumable({
+    file,
+    token,
+    onProgress,
+    signal,
+    startPath: `/api/panel-admin/clients/${userId}/deliveries`,
+    startBody: {},
+    completePath: (id) => `/api/panel-admin/deliveries/${id}/complete`,
+    cancelPath: (id) => `/api/panel-admin/deliveries/${id}`,
+  });
+}
+
+async function uploadResumable({
+  file,
+  token,
+  onProgress,
+  signal,
+  startPath,
+  startBody,
+  completePath,
+  cancelPath,
+}: {
+  file: File;
+  token: string;
+  onProgress: (sent: number) => void;
+  signal?: AbortSignal;
+  startPath: string;
+  startBody: Record<string, unknown>;
+  completePath: (id: number) => string;
+  cancelPath: (id: number) => string;
+}) {
+  const { uploadId, uploadUrl } = await apiFetch<{ uploadId: number; uploadUrl: string }>(startPath, {
     method: 'POST',
     token,
-    body: { name: file.name, size: file.size, mimeType: file.type || 'application/octet-stream', folderId },
+    body: { name: file.name, size: file.size, mimeType: file.type || 'application/octet-stream', ...startBody },
   });
-
   try {
     const total = file.size;
     let offset = 0;
@@ -84,13 +134,13 @@ export async function uploadToPanel(
     }
 
     onProgress(total);
-    await apiFetch(`/api/panel/uploads/${uploadId}/complete`, {
+    await apiFetch(completePath(uploadId), {
       method: 'POST',
       token,
       body: { driveFileId: driveFile.id },
     });
   } catch (err) {
-    apiFetch(`/api/panel/uploads/${uploadId}`, { method: 'DELETE', token }).catch(() => {});
+    apiFetch(cancelPath(uploadId), { method: 'DELETE', token }).catch(() => {});
     throw err;
   }
 }

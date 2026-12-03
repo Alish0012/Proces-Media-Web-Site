@@ -131,8 +131,9 @@ router.get('/clients', admin, async (req, res, next) => {
   try {
     const { rows } = await db.query(
       `SELECT c.user_id, c.status, c.upload_enabled, c.quota_bytes, c.created_at, u.name, u.email,
-         COALESCE(SUM(f.size_bytes) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready'), 0)::bigint AS used_bytes,
-         COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready') AS file_count
+         COALESCE(SUM(f.size_bytes) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'upload'), 0)::bigint AS used_bytes,
+         COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'upload') AS file_count,
+         COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'delivery') AS delivery_count
        FROM panel_clients c JOIN users u ON u.id = c.user_id
        LEFT JOIN panel_files f ON f.user_id = c.user_id
        WHERE c.status <> 'pending' OR c.drive_folder_id IS NOT NULL
@@ -144,6 +145,7 @@ router.get('/clients', admin, async (req, res, next) => {
         quota_bytes: Number(c.quota_bytes),
         used_bytes: Number(c.used_bytes),
         file_count: Number(c.file_count),
+        delivery_count: Number(c.delivery_count),
       })),
     });
   } catch (err) {
@@ -194,15 +196,125 @@ router.get('/clients/:userId/items', admin, async (req, res, next) => {
         [userId]
       ),
       db.query(
-        `SELECT id, folder_id, name, size_bytes, mime_type, created_at FROM panel_files
+        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at FROM panel_files
          WHERE user_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at DESC`,
         [userId]
       ),
     ]);
+    const all = files.rows.map(links.withLinks);
     res.json({
       folders: folders.rows,
-      files: files.rows.map(links.withLinks),
+      files: all.filter((f) => f.kind === 'upload'),
+      deliveries: all.filter((f) => f.kind === 'delivery'),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Teslim dosyaları: yönetici yükler, müşterinin "Teslim edilenler" bölümünde görünür ---
+const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 200);
+
+async function deliveryFolder(userId) {
+  const { rows } = await db.query(
+    'SELECT drive_folder_id, delivery_folder_id FROM panel_clients WHERE user_id = $1',
+    [userId]
+  );
+  const c = rows[0];
+  if (!c || !c.drive_folder_id) throw drive.httpError(400, 'Bu müşterinin klasörü yok (önce onaylanmalı).');
+  if (c.delivery_folder_id) {
+    const f = await drive.getFile(c.delivery_folder_id).catch(() => null);
+    if (f && !f.trashed) return c.delivery_folder_id;
+  }
+  const created = await drive.createFolder('Teslim Edilenler', c.drive_folder_id);
+  await db.query('UPDATE panel_clients SET delivery_folder_id = $1 WHERE user_id = $2', [created.id, userId]);
+  return created.id;
+}
+
+router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
+  try {
+    const userId = Number(req.params.userId);
+    const name = cleanName(req.body.name);
+    const size = Number(req.body.size);
+    const mimeType = String(req.body.mimeType || 'application/octet-stream').slice(0, 150);
+    if (!name || !Number.isSafeInteger(size) || size <= 0) {
+      return res.status(400).json({ error: 'Dosya bilgisi geçersiz.' });
+    }
+    const parentId = await deliveryFolder(userId);
+    const origin = config.webUrl.replace(/\/$/, '');
+    const reqOrigin = req.get('origin');
+    const uploadUrl = await drive.createResumableSession({
+      name,
+      parentId,
+      size,
+      mimeType,
+      origin: reqOrigin && reqOrigin.replace('://www.', '://') === origin ? reqOrigin : origin,
+    });
+    const { rows } = await db.query(
+      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by)
+       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5) RETURNING id`,
+      [userId, name, size, mimeType, req.user.id]
+    );
+    res.status(201).json({ uploadId: rows[0].id, uploadUrl });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT f.*, c.delivery_folder_id, u.email, u.name AS user_name FROM panel_files f
+       JOIN panel_clients c ON c.user_id = f.user_id JOIN users u ON u.id = f.user_id
+       WHERE f.id = $1 AND f.kind = 'delivery' AND f.status = 'uploading' AND f.deleted_at IS NULL`,
+      [Number(req.params.id)]
+    );
+    const row = rows[0];
+    if (!row) return res.status(404).json({ error: 'Yükleme bulunamadı.' });
+    const driveFileId = String(req.body.driveFileId || '');
+    const file = driveFileId ? await drive.getFile(driveFileId).catch(() => null) : null;
+    if (
+      !file ||
+      file.trashed ||
+      !(file.parents || []).includes(row.delivery_folder_id) ||
+      Number(file.size) !== Number(row.size_bytes)
+    ) {
+      return res.status(400).json({ error: 'Yüklenen dosya doğrulanamadı.' });
+    }
+    await db.query(`UPDATE panel_files SET status = 'ready', drive_file_id = $1, mime_type = $2 WHERE id = $3`, [
+      file.id,
+      file.mimeType || row.mime_type,
+      row.id,
+    ]);
+    await logEvent(row.user_id, 'delivery', row.name);
+    mailer
+      .sendPanelDeliveryEmail(row.email, { fileName: row.name })
+      .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+    res.json({ ok: true });
+  } catch (err) {
+    if (err.code === '23505') return res.status(400).json({ error: 'Bu dosya zaten kayıtlı.' });
+    next(err);
+  }
+});
+
+// Yarım kalan teslim yüklemesini iptal et ya da teslim edilmiş dosyayı kaldır (Drive çöpüne).
+router.delete('/deliveries/:id', admin, async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT id, user_id, name, status, drive_file_id FROM panel_files
+       WHERE id = $1 AND kind = 'delivery' AND deleted_at IS NULL`,
+      [Number(req.params.id)]
+    );
+    const row = rows[0];
+    if (!row) return res.json({ ok: true });
+    if (row.status === 'uploading') {
+      await db.query('DELETE FROM panel_files WHERE id = $1', [row.id]);
+      return res.json({ ok: true });
+    }
+    if (row.drive_file_id) await drive.trash(row.drive_file_id);
+    await db.query('UPDATE panel_files SET deleted_at = now() WHERE id = $1', [row.id]);
+    await logEvent(row.user_id, 'delete_delivery', row.name);
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }

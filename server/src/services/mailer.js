@@ -127,7 +127,20 @@ async function sendPanelDecisionEmail(toEmail, { approved, quotaGb }) {
   });
 }
 
+async function sendPanelDeliveryEmail(toEmail, { fileName }) {
+  await send({
+    to: toEmail,
+    subject: 'Proces Media - Teslim dosyanız hazır',
+    html: `
+      <p>Merhaba,</p>
+      <p>Projeniz için yeni bir teslim dosyası yüklendi: <strong>${esc(fileName)}</strong></p>
+      <p><a href="${config.webUrl}/panel?tab=teslim">Müşteri Paneli'nde "Teslim edilenler" bölümünden izleyebilir ve indirebilirsiniz.</a></p>
+    `,
+  });
+}
+
 module.exports = {
+  sendPanelDeliveryEmail,
   sendPasswordResetEmail,
   sendPurchaseConfirmationEmail,
   sendNewSaleNotification,
