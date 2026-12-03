@@ -37,7 +37,7 @@ export default function Footer() {
         <div className="mt-14 flex flex-col justify-between gap-12 border-t border-white/10 pt-10 md:flex-row">
           <div>
             <p className="font-display flex items-center gap-2 text-lg font-semibold">
-              <Image src="/logo.png" alt="Proces Media" width={28} height={28} className="rounded-md" />
+              <Image src="/pm-logo.png" alt="Proces Media" width={28} height={28} className="rounded-md" />
               Proces Media
             </p>
             <p className="mt-3 max-w-xs text-sm text-white/40">

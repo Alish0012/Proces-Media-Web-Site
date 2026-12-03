@@ -79,7 +79,7 @@ export default function Navbar() {
     <header className="sticky top-0 z-50">
       <div className="container-page flex h-20 items-center justify-between gap-6">
         <Link href="/" className="flex shrink-0 items-center gap-2.5">
-          <Image src="/logo.png" alt="Proces Media" width={26} height={26} className="rounded-md" priority />
+          <Image src="/pm-logo.png" alt="Proces Media" width={26} height={26} className="rounded-md" priority />
           <span className="font-display text-sm font-semibold uppercase tracking-[0.2em]">Proces Media</span>
         </Link>
 
