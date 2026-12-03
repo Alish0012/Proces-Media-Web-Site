@@ -40,7 +40,8 @@ const eventText: Record<string, (d: string) => string> = {
   delete_folder: (d) => `klasör sildi: ${d}`,
 };
 
-export default function PanelAdmin({ driveResult }: { driveResult?: string | null }) {
+// compact: menüdeki Müşteri Paneli sayfası için yalnızca müşteri listesi.
+export default function PanelAdmin({ driveResult, compact = false }: { driveResult?: string | null; compact?: boolean }) {
   const { token } = useAuth();
   const [drive, setDrive] = useState<DriveStatus | null>(null);
   const [requests, setRequests] = useState<Req[]>([]);
@@ -115,6 +116,8 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
       {driveResult === 'error' && <p className="text-sm text-red-400">Google Drive bağlanamadı, tekrar deneyin.</p>}
       {error && <p className="text-sm text-red-400">{error}</p>}
 
+      {!compact && (
+        <>
       <div className="card flex flex-wrap items-center justify-between gap-4 p-6">
         <div>
           <p className="font-display font-semibold text-paper">Google Drive</p>
@@ -165,6 +168,9 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
           ))}
         </div>
       </div>
+
+        </>
+      )}
 
       <div>
         <p className="font-display text-xl font-semibold text-paper">Müşteriler ({clients.length})</p>
@@ -229,6 +235,7 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
         </div>
       </div>
 
+      {!compact && (
       <div>
         <p className="font-display text-xl font-semibold text-paper">Son hareketler</p>
         <div className="card mt-4 divide-y divide-white/5 text-sm">
@@ -243,6 +250,7 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
           ))}
         </div>
       </div>
+      )}
     </div>
   );
 }

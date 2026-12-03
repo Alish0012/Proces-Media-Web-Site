@@ -86,7 +86,7 @@ export default function AdminNotifier() {
             <button
               onClick={() => {
                 markSeen([r.id]);
-                router.push('/panel');
+                router.push('/yonetim?tab=panel');
               }}
               className="btn-noir flex-1 !py-2"
             >
@@ -97,7 +97,7 @@ export default function AdminNotifier() {
         </div>
       ))}
       {toasts.length > shown.length && (
-        <button onClick={() => router.push('/panel')} className="self-end text-xs text-white/60 hover:text-white">
+        <button onClick={() => router.push('/yonetim?tab=panel')} className="self-end text-xs text-white/60 hover:text-white">
           +{toasts.length - shown.length} istek daha
         </button>
       )}

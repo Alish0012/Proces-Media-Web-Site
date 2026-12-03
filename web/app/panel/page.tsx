@@ -48,10 +48,9 @@ export default function ClientPanelPage() {
     return (
       <PageTransition>
         <section className="container-page py-20">
-          <span className="section-label">Müşteri Paneli · Yönetici</span>
-          <h1 className="font-display mt-4 text-4xl font-semibold sm:text-5xl">Müşteriler ve Dosyalar</h1>
-          <div className="mt-10">
-            <PanelAdmin />
+          <span className="section-label">Müşteri Paneli</span>
+          <div className="mt-6">
+            <PanelAdmin compact />
           </div>
         </section>
       </PageTransition>
