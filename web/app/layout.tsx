@@ -7,6 +7,7 @@ import AnimatedBackground from '@/components/AnimatedBackground';
 import ScrollProgress from '@/components/ScrollProgress';
 import { AuthProvider } from '@/lib/auth-context';
 import { CartProvider } from '@/lib/cart-context';
+import AdminNotifier from '@/components/AdminNotifier';
 
 const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
@@ -40,6 +41,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               <Navbar />
               <main className="min-h-[70vh]">{children}</main>
               <Footer />
+              <AdminNotifier />
             </CartProvider>
           </AuthProvider>
         </div>

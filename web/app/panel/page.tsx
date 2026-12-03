@@ -6,6 +6,7 @@ import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { CAMERA_MESSAGE, formatBytes, isCameraCapture, uploadToPanel } from '@/lib/panelUpload';
+import PanelAdmin from '@/components/PanelAdmin';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 
 type Me = {
@@ -26,20 +27,38 @@ export default function ClientPanelPage() {
   const { user, token, loading } = useAuth();
   const router = useRouter();
   const [me, setMe] = useState<Me | null>(null);
+  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
 
   useEffect(() => {
     if (!loading && !user) router.push('/giris?next=/panel');
   }, [loading, user, router]);
 
   const loadMe = useCallback(async () => {
-    if (!token) return;
+    if (!token || isAdmin) return;
     setMe(await apiFetch<Me>('/api/panel/me', { token }));
-  }, [token]);
+  }, [token, isAdmin]);
   useEffect(() => {
     loadMe().catch(() => {});
   }, [loadMe]);
 
-  if (loading || !user || !me) return null;
+  if (loading || !user) return null;
+
+  // Yöneticiler bu sayfada tüm müşterileri, istekleri ve dosyaları yönetir.
+  if (isAdmin) {
+    return (
+      <PageTransition>
+        <section className="container-page py-20">
+          <span className="section-label">Müşteri Paneli · Yönetici</span>
+          <h1 className="font-display mt-4 text-4xl font-semibold sm:text-5xl">Müşteriler ve Dosyalar</h1>
+          <div className="mt-10">
+            <PanelAdmin />
+          </div>
+        </section>
+      </PageTransition>
+    );
+  }
+
+  if (!me) return null;
 
   return (
     <PageTransition>

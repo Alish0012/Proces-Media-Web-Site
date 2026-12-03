@@ -6,6 +6,7 @@ import { apiFetch, ApiError } from '@/lib/api';
 import { formatBytes } from '@/lib/panelUpload';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 import UserProfileModal from '@/components/UserProfileModal';
+import { PANEL_REQUESTS_EVENT } from '@/components/AdminNotifier';
 
 type DriveStatus = { configured: boolean; connected: boolean; email: string | null };
 type Req = { id: number; user_id: number; note: string; created_at: string; name: string; email: string };
@@ -78,6 +79,9 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
   }, [call]);
   useEffect(() => {
     load();
+    // Yeni istek bildirimi gelince listeyi yenile.
+    window.addEventListener(PANEL_REQUESTS_EVENT, load);
+    return () => window.removeEventListener(PANEL_REQUESTS_EVENT, load);
   }, [load]);
 
   async function connectDrive() {
@@ -88,9 +92,15 @@ export default function PanelAdmin({ driveResult }: { driveResult?: string | nul
   async function decide(r: Req, approve: boolean) {
     if (approve) {
       const gb = Number(quota[r.id] || 50);
-      if (await call(`/api/panel-admin/requests/${r.id}/approve`, 'POST', { quotaGb: gb })) load();
+      if (await call(`/api/panel-admin/requests/${r.id}/approve`, 'POST', { quotaGb: gb })) {
+        load();
+        window.dispatchEvent(new Event(PANEL_REQUESTS_EVENT + ':refresh'));
+      }
     } else if (confirm(`${r.name} isteği reddedilsin mi?`)) {
-      if (await call(`/api/panel-admin/requests/${r.id}/reject`, 'POST')) load();
+      if (await call(`/api/panel-admin/requests/${r.id}/reject`, 'POST')) {
+        load();
+        window.dispatchEvent(new Event(PANEL_REQUESTS_EVENT + ':refresh'));
+      }
     }
   }
 
