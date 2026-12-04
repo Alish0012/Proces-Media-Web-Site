@@ -32,7 +32,13 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
   const type = effectiveType(item);
   const thumb = itemThumb(item);
   return (
-    <button onClick={onOpen} className="card group block text-left">
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => e.key === 'Enter' && onOpen()}
+      className="card group block cursor-pointer text-left"
+    >
       <div
         className={`relative flex items-center justify-center overflow-hidden bg-black/40 ${
           type === 'instagram' && !thumb ? 'aspect-[4/5]' : 'aspect-video'
@@ -43,9 +49,11 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
           <img src={thumb} alt={item.title} className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105" />
         ) : type === 'instagram' && instagramPreview(item.media_url) ? (
           // Kapak yüklenmediyse gönderinin ilk sayfası Instagram'ın kendi gömme görünümüyle
-          // gösterilir; üstteki profil satırı kırpılır, tıklamalar karta gider. Çerçeve yüksekliği
-          // karta eşit tutulur, yoksa Instagram içeriği dikeyde ortalayıp görseli kaydırıyor.
-          <span className="pointer-events-none absolute inset-0 overflow-hidden bg-white">
+          // gösterilir; üstteki profil satırı kırpılır. Çerçeve yüksekliği karta eşit tutulur,
+          // yoksa Instagram içeriği dikeyde ortalayıp görseli kaydırıyor. Gönderinin ‹ › okları
+          // tıklanabilir kalsın diye yalnızca sağ/sol kenarın ortası serbest; kartın geri kalanına
+          // tıklamak (Instagram'a gitmek yerine) büyük önizlemeyi açar.
+          <span className="absolute inset-0 overflow-hidden bg-white">
             <iframe
               src={instagramPreview(item.media_url)!}
               title={item.title}
@@ -55,6 +63,11 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
               className="absolute left-0 w-full border-0"
               style={{ top: -INSTAGRAM_HEADER, height: `calc(100% + ${INSTAGRAM_HEADER}px)` }}
             />
+            <span className="absolute inset-y-0 left-12 right-12" />
+            <span className="absolute left-0 top-0 h-[42%] w-12" />
+            <span className="absolute bottom-0 left-0 h-[42%] w-12" />
+            <span className="absolute right-0 top-0 h-[42%] w-12" />
+            <span className="absolute bottom-0 right-0 h-[42%] w-12" />
           </span>
         ) : (
           <span className="text-4xl">🎬</span>
@@ -79,7 +92,7 @@ function Card({ item, onOpen }: { item: PortfolioItem; onOpen: () => void }) {
         {item.description && <p className="mt-2 line-clamp-2 text-sm text-white/60">{item.description}</p>}
         <span className="mt-4 inline-block text-sm text-accent-400">Projeyi İncele →</span>
       </div>
-    </button>
+    </div>
   );
 }
 
