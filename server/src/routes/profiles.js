@@ -86,9 +86,10 @@ router.get('/admin/users', admin, async (req, res, next) => {
   try {
     const q = `%${String(req.query.q || '').toLowerCase()}%`;
     const { rows } = await db.query(
-      `SELECT id, name, email, role, is_reference FROM users
-       WHERE lower(email) LIKE $1 OR lower(name) LIKE $1
-       ORDER BY created_at DESC LIMIT 50`,
+      `SELECT u.id, u.name, u.email, u.role, u.is_reference, p.code AS referred_code, o.name AS referred_by
+       FROM users u LEFT JOIN promo_codes p ON p.id = u.referred_promo_id LEFT JOIN users o ON o.id = p.owner_user_id
+       WHERE lower(u.email) LIKE $1 OR lower(u.name) LIKE $1 OR lower(p.code) LIKE $1
+       ORDER BY u.created_at DESC LIMIT 50`,
       [q]
     );
     res.json({ users: rows });
@@ -101,7 +102,10 @@ router.get('/admin/users', admin, async (req, res, next) => {
 router.get('/admin/users/:id', admin, async (req, res, next) => {
   try {
     const { rows } = await db.query(
-      `SELECT ${PUBLIC_FIELDS}, email, role, is_reference, created_at FROM users WHERE id = $1`,
+      `SELECT u.id, u.name, u.avatar_url, u.bio, u.intro, u.socials, u.email, u.role, u.is_reference, u.created_at,
+         p.code AS referred_code, o.name AS referred_by, u.referred_at
+       FROM users u LEFT JOIN promo_codes p ON p.id = u.referred_promo_id LEFT JOIN users o ON o.id = p.owner_user_id
+       WHERE u.id = $1`,
       [Number(req.params.id)]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });

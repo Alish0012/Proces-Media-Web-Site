@@ -19,6 +19,7 @@ async function findValidPromo(client, rawCode, { forUpdate = false } = {}) {
 
 // Ödeme sağlayıcıları 0 TL ödeme kabul etmediği için toplam en az 1 TL kalır.
 function computeDiscount(promo, subtotal) {
+  if (promo.discount_type === 'none') return 0;
   const raw =
     promo.discount_type === 'percent'
       ? (subtotal * Math.min(Number(promo.discount_value), 100)) / 100

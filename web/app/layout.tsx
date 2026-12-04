@@ -9,6 +9,7 @@ import { AuthProvider } from '@/lib/auth-context';
 import { CartProvider } from '@/lib/cart-context';
 import AdminNotifier from '@/components/AdminNotifier';
 import UploadDock from '@/components/UploadDock';
+import { PromoAutoRedeem } from '@/components/PromoCodePanel';
 import { UploadProvider } from '@/lib/upload-context';
 
 const spaceGrotesk = Space_Grotesk({
@@ -46,6 +47,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 <Footer />
                 <AdminNotifier />
                 <UploadDock />
+                <PromoAutoRedeem />
               </UploadProvider>
             </CartProvider>
           </AuthProvider>

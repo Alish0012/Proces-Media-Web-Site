@@ -6,7 +6,15 @@ import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { PublicProfile, socialPlatforms } from '@/lib/profiles';
 
-type AdminProfile = PublicProfile & { email: string; role: string; is_reference: boolean; created_at: string };
+type AdminProfile = PublicProfile & {
+  email: string;
+  role: string;
+  is_reference: boolean;
+  created_at: string;
+  referred_code: string | null;
+  referred_by: string | null;
+  referred_at: string | null;
+};
 
 const roleLabel: Record<string, string> = {
   member: 'Üye',
@@ -60,6 +68,15 @@ export default function UserProfileModal({ userId, onClose }: { userId: number |
                 </p>
               </div>
             </div>
+            {profile.referred_code && (
+              <p className="rounded-xl border border-accent-500/30 bg-accent-500/10 px-4 py-2.5 text-sm text-paper">
+                Promosyon kodu: <b>{profile.referred_code}</b>
+                {profile.referred_by && <> · <b>{profile.referred_by}</b> aracılığıyla geldi</>}
+                {profile.referred_at && (
+                  <span className="text-white/40"> · {new Date(profile.referred_at).toLocaleDateString('tr-TR')}</span>
+                )}
+              </p>
+            )}
             {profile.intro && <p className="text-paper">{profile.intro}</p>}
             {profile.bio ? (
               <p className="whitespace-pre-line text-sm leading-relaxed text-white/70">{profile.bio}</p>

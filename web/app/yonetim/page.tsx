@@ -25,8 +25,12 @@ const roleLabel: Record<string, string> = {
 type PromoCode = {
   id: number;
   code: string;
-  discount_type: 'percent' | 'amount';
+  discount_type: 'percent' | 'amount' | 'none';
   discount_value: string;
+  owner_user_id: number | null;
+  owner_name: string | null;
+  owner_email: string | null;
+  referred_count: number;
   usage_limit: number | null;
   used_count: number;
   starts_at: string | null;
@@ -34,7 +38,15 @@ type PromoCode = {
   is_active: boolean;
 };
 
-type AdminUser = { id: number; name: string; email: string; role: string; is_reference: boolean };
+type AdminUser = {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+  is_reference: boolean;
+  referred_code?: string | null;
+  referred_by?: string | null;
+};
 
 const tabBtn = (on: boolean) =>
   `rounded-full border px-4 py-2 text-sm transition ${
@@ -110,18 +122,34 @@ function useApi() {
 
 const toLocalInput = (v: string | null) => (v ? new Date(v).toISOString().slice(0, 16) : '');
 
-const emptyCode = { code: '', discountType: 'percent', discountValue: '', usageLimit: '', startsAt: '', expiresAt: '', isActive: true };
+const emptyCode = { code: '', discountType: 'none', discountValue: '', usageLimit: '', startsAt: '', expiresAt: '', isActive: true, ownerUserId: '' };
+type Owner = { id: number; name: string; email: string; role: string };
+type Referred = { id: number; name: string; email: string; referred_at: string };
 
 function CodesAdmin() {
   const { call, error } = useApi();
   const [codes, setCodes] = useState<PromoCode[]>([]);
   const [form, setForm] = useState(emptyCode);
   const [editId, setEditId] = useState<number | null>(null);
+  const [owners, setOwners] = useState<Owner[]>([]);
+  const [openCode, setOpenCode] = useState<number | null>(null);
+  const [referred, setReferred] = useState<Referred[] | null>(null);
 
   const load = useCallback(async () => {
     const d = await call<{ codes: PromoCode[] }>('/api/promo');
     if (d) setCodes(d.codes);
   }, [call]);
+  useEffect(() => {
+    call<{ users: Owner[] }>('/api/promo/owners').then((d) => d && setOwners(d.users));
+  }, [call]);
+
+  async function toggleUsers(id: number) {
+    if (openCode === id) return setOpenCode(null);
+    setOpenCode(id);
+    setReferred(null);
+    const d = await call<{ users: Referred[] }>(`/api/promo/${id}/users`);
+    setReferred(d ? d.users : []);
+  }
   useEffect(() => {
     load();
   }, [load]);
@@ -151,6 +179,7 @@ function CodesAdmin() {
       startsAt: toLocalInput(c.starts_at),
       expiresAt: toLocalInput(c.expires_at),
       isActive: c.is_active,
+      ownerUserId: c.owner_user_id ? String(c.owner_user_id) : '',
     });
   }
 
@@ -164,12 +193,25 @@ function CodesAdmin() {
       <form onSubmit={save} className="card h-fit space-y-3 p-6">
         <p className="font-display font-semibold text-paper">{editId ? 'Kodu Düzenle' : 'Yeni Kod'}</p>
         <input required placeholder="KOD" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })} className="input-field" />
+        <label className="block text-xs text-white/50">Kimin kodu? (kod girenler bu kişiden gelmiş sayılır)
+          <select value={form.ownerUserId} onChange={(e) => setForm({ ...form, ownerUserId: e.target.value })} className="input-field mt-1">
+            <option value="" className="bg-surface">— Kimseye bağlı değil —</option>
+            {owners.map((o) => (
+              <option key={o.id} value={o.id} className="bg-surface">
+                {o.name} ({o.email}){o.role === 'influencer' ? ' · Influencer' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
         <div className="flex gap-2">
           <select value={form.discountType} onChange={(e) => setForm({ ...form, discountType: e.target.value })} className="input-field">
+            <option value="none" className="bg-surface">İndirim yok (sadece takip)</option>
             <option value="percent" className="bg-surface">Yüzde (%)</option>
             <option value="amount" className="bg-surface">Tutar (TRY)</option>
           </select>
-          <input required type="number" min="0.01" step="0.01" placeholder="Değer" value={form.discountValue} onChange={(e) => setForm({ ...form, discountValue: e.target.value })} className="input-field" />
+          {form.discountType !== 'none' && (
+            <input required type="number" min="0.01" step="0.01" placeholder="Değer" value={form.discountValue} onChange={(e) => setForm({ ...form, discountValue: e.target.value })} className="input-field" />
+          )}
         </div>
         <input type="number" min="1" placeholder="Kullanım limiti (boş = sınırsız)" value={form.usageLimit} onChange={(e) => setForm({ ...form, usageLimit: e.target.value })} className="input-field" />
         <label className="block text-xs text-white/50">Başlangıç
@@ -204,15 +246,37 @@ function CodesAdmin() {
                   </span>
                 </p>
                 <p className="text-white/50">
-                  {c.discount_type === 'percent' ? `%${Number(c.discount_value)}` : `${Number(c.discount_value)} TRY`} ·{' '}
-                  {c.used_count}/{c.usage_limit ?? '∞'} kullanım
+                  {c.owner_name ? <span className="text-paper">{c.owner_name}</span> : 'Kimseye bağlı değil'} ·{' '}
+                  {c.discount_type === 'none'
+                    ? 'İndirimsiz'
+                    : c.discount_type === 'percent'
+                      ? `%${Number(c.discount_value)}`
+                      : `${Number(c.discount_value)} TRY`}
+                  {c.usage_limit ? ` · limit ${c.usage_limit}` : ''}
                   {c.expires_at && ` · ${new Date(c.expires_at).toLocaleDateString('tr-TR')} tarihine kadar`}
                 </p>
               </div>
               <div className="flex gap-3">
+                <button onClick={() => toggleUsers(c.id)} className="font-semibold text-accent-400 hover:text-accent-300">
+                  {c.referred_count} kişi geldi {openCode === c.id ? '▴' : '▾'}
+                </button>
                 <button onClick={() => edit(c)} className="text-white/60 hover:text-white">Düzenle</button>
                 <button onClick={() => remove(c.id)} className="text-white/40 hover:text-red-400">Sil</button>
               </div>
+              {openCode === c.id && (
+                <div className="w-full rounded-xl bg-white/[0.03] p-3">
+                  {referred === null && <p className="text-white/40">Yükleniyor...</p>}
+                  {referred?.length === 0 && <p className="text-white/40">Bu kodu henüz kimse girmedi.</p>}
+                  {referred?.map((u) => (
+                    <p key={u.id} className="flex justify-between gap-3 py-1">
+                      <span className="truncate text-white/80">
+                        {u.name} <span className="text-white/40">{u.email}</span>
+                      </span>
+                      <span className="shrink-0 text-white/30">{new Date(u.referred_at).toLocaleDateString('tr-TR')}</span>
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
           );
         })}
@@ -472,13 +536,13 @@ function UsersAdmin() {
       role: next.role,
       isReference: next.is_reference,
     });
-    if (d) setUsers((list) => list.map((x) => (x.id === u.id ? d.user : x)));
+    if (d) setUsers((list) => list.map((x) => (x.id === u.id ? { ...x, ...d.user } : x)));
   }
 
   return (
     <div>
       <form onSubmit={(e) => { e.preventDefault(); search(q); }} className="flex max-w-md gap-2">
-        <input placeholder="Ad veya e-posta ara" value={q} onChange={(e) => setQ(e.target.value)} className="input-field !py-2.5" />
+        <input placeholder="Ad, e-posta veya kod ara" value={q} onChange={(e) => setQ(e.target.value)} className="input-field !py-2.5" />
         <button className="btn-noir !px-5 !py-2.5">Ara</button>
       </form>
       {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
@@ -489,6 +553,11 @@ function UsersAdmin() {
             <button onClick={() => setProfileId(u.id)} className="min-w-0 text-left" title="Profili gör">
               <p className="font-semibold text-paper hover:underline">{u.name}</p>
               <p className="truncate text-white/50">{u.email}</p>
+              {u.referred_code && (
+                <p className="mt-0.5 text-xs text-accent-400">
+                  Kod: {u.referred_code}{u.referred_by ? ` · ${u.referred_by} aracılığıyla geldi` : ''}
+                </p>
+              )}
             </button>
             <div className="flex items-center gap-4">
               {isAdminRole(u.role) ? (
