@@ -108,6 +108,7 @@ function ProfileMenu() {
             className="absolute right-0 top-full z-20 mt-3 w-52 rounded-2xl bg-surface-card p-2"
           >
             <Link href="/hesabim/profil" onClick={() => setOpen(false)} className={menuItem}>Profilim</Link>
+            <Link href="/hesabim/profil#promosyon" onClick={() => setOpen(false)} className={menuItem}>Promosyon Kodu</Link>
             <Link href="/sepet" onClick={() => setOpen(false)} className={menuItem}>
               Sepetim{items.length > 0 && ` (${items.length})`}
             </Link>
@@ -189,6 +190,7 @@ export default function Navbar() {
               {user ? (
                 <>
                   <Link href="/hesabim/profil" onClick={close} className="text-white/80">Profilim</Link>
+                  <Link href="/hesabim/profil#promosyon" onClick={close} className="text-white/80">Promosyon Kodu</Link>
                   <Link href="/sepet" onClick={close} className="text-white/80">Sepetim ({items.length})</Link>
                   {(user.role === 'admin' || user.role === 'super_admin') && (
                     <Link href="/yonetim" onClick={close} className="text-white/80">Yönetim Paneli</Link>

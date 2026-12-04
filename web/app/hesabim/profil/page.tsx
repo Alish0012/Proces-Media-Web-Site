@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import ProfileAvatar from '@/components/ProfileAvatar';
 import ImageUpload from '@/components/ImageUpload';
+import PromoCodePanel from '@/components/PromoCodePanel';
+import Link from 'next/link';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { PublicProfile, Socials, socialPlatforms } from '@/lib/profiles';
@@ -113,6 +115,18 @@ export default function ProfileEditPage() {
             {saving ? 'Kaydediliyor...' : 'Değişiklikleri Kaydet'}
           </button>
         </form>
+
+        {/* Girişte promosyon kodunu girmeyi unutanlar buradan ekleyebilir; kod sepette uygulanır. */}
+        <div id="promosyon" className="card mt-8 max-w-2xl scroll-mt-28 space-y-4 p-8">
+          <div>
+            <p className="font-display text-xl font-semibold text-paper">Promosyon Kodu</p>
+            <p className="mt-1 text-sm text-white/50">
+              Size verilen promosyon kodunu buraya girin. Kod kaydedilir ve alışverişte sepetinizde otomatik uygulanır.
+            </p>
+          </div>
+          <PromoCodePanel compact />
+          <Link href="/sepet" className="inline-block text-sm text-accent-400 hover:underline">Sepete git →</Link>
+        </div>
       </section>
     </PageTransition>
   );
