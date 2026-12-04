@@ -1,4 +1,4 @@
-import { apiFetch } from './api';
+import { apiFetch, ApiError } from './api';
 
 // Dosya tarayıcıdan doğrudan Google Drive'a parça parça (resumable) yüklenir; bizim
 // sunucumuz yalnızca yükleme oturumunu açar ve bitince sonucu doğrular. Bağlantı koparsa
@@ -8,7 +8,39 @@ const MAX_RETRIES = 8;
 
 type PutResult = { status: number; range: string | null; body: string };
 
-function put(url: string, body: Blob | null, range: string, onProgress?: (loaded: number) => void, signal?: AbortSignal) {
+// Bir yüklemenin kumandası: duraklat / devam et / iptal. Duraklatınca o anki parça
+// yarıda kesilir; devam edince Drive'a nerede kalındığı sorulup oradan sürdürülür.
+export class UploadTask {
+  paused = false;
+  canceled = false;
+  private abortCurrent: (() => void) | null = null;
+  private waiters: (() => void)[] = [];
+
+  pause() {
+    if (this.paused || this.canceled) return;
+    this.paused = true;
+    this.abortCurrent?.();
+  }
+  resume() {
+    this.paused = false;
+    this.waiters.splice(0).forEach((r) => r());
+  }
+  cancel() {
+    this.canceled = true;
+    this.abortCurrent?.();
+    this.resume();
+  }
+  setAbort(fn: (() => void) | null) {
+    this.abortCurrent = fn;
+  }
+  waitIfPaused() {
+    return this.paused ? new Promise<void>((r) => this.waiters.push(r)) : Promise.resolve();
+  }
+}
+
+const canceledError = () => new DOMException('İptal edildi', 'AbortError');
+
+function put(url: string, body: Blob | null, range: string, task: UploadTask, onProgress?: (loaded: number) => void) {
   return new Promise<PutResult>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url);
@@ -16,10 +48,10 @@ function put(url: string, body: Blob | null, range: string, onProgress?: (loaded
     if (onProgress) xhr.upload.onprogress = (e) => onProgress(e.loaded);
     xhr.onload = () => resolve({ status: xhr.status, range: xhr.getResponseHeader('Range'), body: xhr.responseText });
     xhr.onerror = () => reject(new Error('network'));
-    xhr.onabort = () => reject(new DOMException('İptal edildi', 'AbortError'));
-    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.onabort = () => reject(task.canceled ? canceledError() : new Error('paused'));
+    task.setAbort(() => xhr.abort());
     xhr.send(body);
-  });
+  }).finally(() => task.setAbort(null));
 }
 
 // "bytes=0-1234" → sıradaki bayt (1235)
@@ -30,18 +62,18 @@ const nextFromRange = (range: string | null) => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function uploadToPanel(
-  file: File,
-  folderId: number | null,
-  token: string,
-  onProgress: (sent: number) => void,
-  signal?: AbortSignal
-) {
+type Common = {
+  task: UploadTask;
+  onProgress: (sent: number) => void;
+  // Aynı dosya daha önce yüklendiyse sunucunun mesajıyla sorulur; true dönerse yine de yüklenir.
+  onDuplicate?: (message: string) => boolean | Promise<boolean>;
+};
+
+export function uploadToPanel(file: File, folderId: number | null, token: string, opts: Common) {
   return uploadResumable({
     file,
     token,
-    onProgress,
-    signal,
+    ...opts,
     startPath: '/api/panel/uploads',
     startBody: { folderId },
     completePath: (id) => `/api/panel/uploads/${id}/complete`,
@@ -50,18 +82,11 @@ export async function uploadToPanel(
 }
 
 // Yönetici: müşteriye teslim dosyası yükler (müşterinin "Teslim edilenler" bölümüne).
-export async function uploadDelivery(
-  file: File,
-  userId: number,
-  token: string,
-  onProgress: (sent: number) => void,
-  signal?: AbortSignal
-) {
+export function uploadDelivery(file: File, userId: number, token: string, opts: Common) {
   return uploadResumable({
     file,
     token,
-    onProgress,
-    signal,
+    ...opts,
     startPath: `/api/panel-admin/clients/${userId}/deliveries`,
     startBody: {},
     completePath: (id) => `/api/panel-admin/deliveries/${id}/complete`,
@@ -72,27 +97,48 @@ export async function uploadDelivery(
 async function uploadResumable({
   file,
   token,
+  task,
   onProgress,
-  signal,
+  onDuplicate,
   startPath,
   startBody,
   completePath,
   cancelPath,
-}: {
+}: Common & {
   file: File;
   token: string;
-  onProgress: (sent: number) => void;
-  signal?: AbortSignal;
   startPath: string;
   startBody: Record<string, unknown>;
   completePath: (id: number) => string;
   cancelPath: (id: number) => string;
 }) {
-  const { uploadId, uploadUrl } = await apiFetch<{ uploadId: number; uploadUrl: string }>(startPath, {
-    method: 'POST',
-    token,
-    body: { name: file.name, size: file.size, mimeType: file.type || 'application/octet-stream', ...startBody },
-  });
+  const start = (force: boolean) =>
+    apiFetch<{ uploadId: number; uploadUrl: string }>(startPath, {
+      method: 'POST',
+      token,
+      body: { name: file.name, size: file.size, mimeType: file.type || 'application/octet-stream', force, ...startBody },
+    });
+  let session: { uploadId: number; uploadUrl: string };
+  try {
+    session = await start(false);
+  } catch (err) {
+    if ((err as ApiError).status === 409 && onDuplicate && (await onDuplicate((err as Error).message))) {
+      session = await start(true);
+    } else if ((err as ApiError).status === 409) {
+      throw new Error('Daha önce yüklendiği için atlandı.');
+    } else {
+      throw err;
+    }
+  }
+  const { uploadId, uploadUrl } = session;
+
+  const askOffset = async () => {
+    const st = await put(uploadUrl, null, `bytes */${file.size}`, task).catch(() => null);
+    if (st && (st.status === 200 || st.status === 201)) return { done: JSON.parse(st.body) as { id: string } };
+    if (st && st.status === 308) return { offset: nextFromRange(st.range) ?? 0 };
+    return null;
+  };
+
   try {
     const total = file.size;
     let offset = 0;
@@ -100,14 +146,23 @@ async function uploadResumable({
     let driveFile: { id: string } | null = null;
 
     while (!driveFile) {
+      if (task.paused) {
+        await task.waitIfPaused();
+        if (task.canceled) throw canceledError();
+        // Duraklatma sırasında yarım kalan parçayı Drive'a sorup kaldığı yerden devam et.
+        const st = await askOffset();
+        if (st?.done) {
+          driveFile = st.done;
+          break;
+        }
+        if (st) offset = st.offset!;
+        onProgress(offset);
+      }
+      if (task.canceled) throw canceledError();
       const end = Math.min(offset + CHUNK, total) - 1;
       try {
-        const res = await put(
-          uploadUrl,
-          file.slice(offset, end + 1),
-          `bytes ${offset}-${end}/${total}`,
-          (loaded) => onProgress(offset + loaded),
-          signal
+        const res = await put(uploadUrl, file.slice(offset, end + 1), `bytes ${offset}-${end}/${total}`, task, (loaded) =>
+          onProgress(offset + loaded)
         );
         if (res.status === 200 || res.status === 201) {
           driveFile = JSON.parse(res.body);
@@ -122,23 +177,20 @@ async function uploadResumable({
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') throw err;
+        if ((err as Error).message === 'paused') continue;
         if ((err as Error).message !== 'network' && (err as Error).message !== 'retry') throw err;
         if (++retries > MAX_RETRIES) throw new Error('Bağlantı sorunu nedeniyle yükleme tamamlanamadı.');
         await sleep(Math.min(30000, 1000 * 2 ** retries));
         // Drive'a ne kadarının ulaştığını sor, oradan devam et.
-        const st = await put(uploadUrl, null, `bytes */${total}`, undefined, signal).catch(() => null);
-        if (st && (st.status === 200 || st.status === 201)) driveFile = JSON.parse(st.body);
-        else if (st && st.status === 308) offset = nextFromRange(st.range) ?? 0;
+        const st = await askOffset();
+        if (st?.done) driveFile = st.done;
+        else if (st) offset = st.offset!;
       }
       onProgress(offset);
     }
 
     onProgress(total);
-    await apiFetch(completePath(uploadId), {
-      method: 'POST',
-      token,
-      body: { driveFileId: driveFile.id },
-    });
+    await apiFetch(completePath(uploadId), { method: 'POST', token, body: { driveFileId: driveFile.id } });
   } catch (err) {
     apiFetch(cancelPath(uploadId), { method: 'DELETE', token }).catch(() => {});
     throw err;

@@ -8,6 +8,8 @@ import ScrollProgress from '@/components/ScrollProgress';
 import { AuthProvider } from '@/lib/auth-context';
 import { CartProvider } from '@/lib/cart-context';
 import AdminNotifier from '@/components/AdminNotifier';
+import UploadDock from '@/components/UploadDock';
+import { UploadProvider } from '@/lib/upload-context';
 
 const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
@@ -38,10 +40,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <div className="relative z-10">
           <AuthProvider>
             <CartProvider>
-              <Navbar />
-              <main className="min-h-[70vh]">{children}</main>
-              <Footer />
-              <AdminNotifier />
+              <UploadProvider>
+                <Navbar />
+                <main className="min-h-[70vh]">{children}</main>
+                <Footer />
+                <AdminNotifier />
+                <UploadDock />
+              </UploadProvider>
             </CartProvider>
           </AuthProvider>
         </div>

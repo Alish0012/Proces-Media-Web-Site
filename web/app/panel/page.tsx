@@ -1,11 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
-import { CAMERA_MESSAGE, formatBytes, isCameraCapture, uploadToPanel } from '@/lib/panelUpload';
+import { CAMERA_MESSAGE, formatBytes, isCameraCapture } from '@/lib/panelUpload';
+import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
 import PanelAdmin from '@/components/PanelAdmin';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 
@@ -19,7 +20,6 @@ type Me = {
 type Folder = { id: number; name: string };
 type FileItem = PanelFile;
 type Items = { path: Folder[]; folders: Folder[]; files: FileItem[] };
-type Upload = { key: string; name: string; size: number; sent: number; error?: string; done?: boolean; abort: AbortController };
 
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : 'İşlem başarısız.');
 
@@ -66,7 +66,9 @@ export default function ClientPanelPage() {
         <h1 className="font-display mt-4 text-4xl font-semibold sm:text-5xl">Dosyalarım</h1>
         <div className="mt-10">
           {me.status === 'approved' ? (
-            <ClientTabs me={me} onChange={loadMe} />
+            <Suspense fallback={null}>
+              <ClientTabs me={me} onChange={loadMe} />
+            </Suspense>
           ) : (
             <AccessGate me={me} onChange={loadMe} />
           )}
@@ -146,7 +148,9 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   const [folderId, setFolderId] = useState<number | null>(null);
   const [items, setItems] = useState<Items | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  const { uploads, enqueue } = useUploads();
+  const [view, setView] = useState<'folders' | 'all'>('folders');
+  const [allFiles, setAllFiles] = useState<(FileItem & { folder_name: string | null; folder_id: number | null })[] | null>(null);
   const [preview, setPreview] = useState<FileItem | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -162,6 +166,29 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const d = await apiFetch<{ files: (FileItem & { folder_name: string | null; folder_id: number | null })[] }>('/api/panel/all-files', { token });
+      setAllFiles(d.files);
+    } catch (err) {
+      setError(errMsg(err));
+    }
+  }, [token]);
+  useEffect(() => {
+    if (view === 'all') loadAll();
+  }, [view, loadAll]);
+
+  // Yükleme bittiğinde (bu sayfadayken veya başka sayfadan dönülmüşken) listeyi yenile.
+  useEffect(() => {
+    const onDone = () => {
+      load();
+      if (view === 'all') loadAll();
+      onChange();
+    };
+    window.addEventListener(UPLOAD_DONE_EVENT, onDone);
+    return () => window.removeEventListener(UPLOAD_DONE_EVENT, onDone);
+  }, [load, loadAll, view, onChange]);
 
   async function act(fn: () => Promise<unknown>) {
     setError(null);
@@ -194,31 +221,18 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
     if (confirm(`"${f.name}" silinsin mi?`)) act(() => apiFetch(`/api/panel/files/${f.id}`, { method: 'DELETE', token }));
   };
 
-  const patch = (key: string, p: Partial<Upload>) =>
-    setUploads((list) => list.map((u) => (u.key === key ? { ...u, ...p } : u)));
-
-  async function startUploads(files: FileList | File[]) {
+  function startUploads(files: FileList | File[]) {
     if (!token) return;
-    const target = folderId;
     const all = Array.from(files);
-    const blocked = all.filter(isCameraCapture);
-    if (blocked.length) setError(CAMERA_MESSAGE);
-    const queue = all.filter((f) => !isCameraCapture(f)).map((file) => ({
-      file,
-      up: { key: `${Date.now()}-${Math.random()}`, name: file.name, size: file.size, sent: 0, abort: new AbortController() },
-    }));
-    setUploads((list) => [...list, ...queue.map((q) => q.up)]);
-    // Sırayla yükle: hepsi aynı anda bağlantıyı paylaşmasın.
-    for (const { file, up } of queue) {
-      try {
-        await uploadToPanel(file, target, token, (sent) => patch(up.key, { sent }), up.abort.signal);
-        patch(up.key, { done: true, sent: file.size });
-      } catch (err) {
-        patch(up.key, { error: (err as Error).name === 'AbortError' ? 'İptal edildi' : errMsg(err) });
-      }
-      load();
-      onChange();
-    }
+    if (all.some(isCameraCapture)) setError(CAMERA_MESSAGE);
+    const ok = all.filter((f) => !isCameraCapture(f));
+    // Aynı dosya şu an zaten yükleniyorsa ikinci kez kuyruğa alma.
+    const active = uploads.filter((u) => u.status === 'queued' || u.status === 'uploading' || u.status === 'paused');
+    const fresh = ok.filter((f) => !active.some((u) => u.name === f.name && u.size === f.size));
+    if (fresh.length < ok.length) setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
+    if (!fresh.length) return;
+    const label = items?.path.length ? items.path[items.path.length - 1].name : 'Ana klasör';
+    enqueue(fresh, { kind: 'panel', folderId, label });
   }
 
   const canUpload = me.uploadEnabled;
@@ -311,40 +325,51 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
       {!canUpload && <p className="text-sm text-yellow-300/80">Yükleme izniniz şu an kapalı. Dosyalarınızı görebilir ve silebilirsiniz.</p>}
       {error && <p className="text-sm text-red-400">{error}</p>}
 
-      {uploads.length > 0 && (
-        <div className="card space-y-3 p-5">
-          <div className="flex items-center justify-between">
-            <p className="text-sm font-semibold text-paper">Yüklemeler</p>
-            <button
-              onClick={() => setUploads((l) => l.filter((u) => !u.done && !u.error))}
-              className="text-xs text-white/40 hover:text-white"
+      {uploads.some((u) => u.target.kind === 'panel' && u.status !== 'done' && u.status !== 'canceled' && u.status !== 'error') && (
+        <p className="text-sm text-white/50">Yükleme sürüyor; sol alttaki kutudan izleyebilir, duraklatabilir veya iptal edebilirsiniz. Başka sayfaya geçseniz de devam eder.</p>
+      )}
+
+      <div className="flex gap-2 text-sm">
+        <button onClick={() => setView('folders')} className={view === 'folders' ? 'font-semibold text-paper underline underline-offset-8' : 'text-white/50 hover:text-white'}>
+          Klasörler
+        </button>
+        <span className="text-white/20">|</span>
+        <button onClick={() => setView('all')} className={view === 'all' ? 'font-semibold text-paper underline underline-offset-8' : 'text-white/50 hover:text-white'}>
+          Tüm yüklediklerim
+        </button>
+      </div>
+
+      {view === 'all' && (
+        <div className="card p-2">
+          {allFiles === null && <p className="p-6 text-white/40">Yükleniyor...</p>}
+          {allFiles?.length === 0 && <p className="p-10 text-center text-white/40">Henüz dosya yüklemediniz.</p>}
+          {allFiles?.map((f) => (
+            <div
+              key={f.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => setPreview(f)}
+              onKeyDown={(e) => e.key === 'Enter' && setPreview(f)}
+              className="group flex cursor-pointer items-center justify-between gap-3 rounded-xl px-4 py-2.5 hover:bg-white/5"
             >
-              Bitenleri temizle
-            </button>
-          </div>
-          {uploads.map((u) => (
-            <div key={u.key} className="text-sm">
-              <div className="flex justify-between gap-3">
-                <span className="truncate text-white/80">{u.name}</span>
-                <span className={`shrink-0 ${u.error ? 'text-red-400' : u.done ? 'text-green-400' : 'text-white/50'}`}>
-                  {u.error || (u.done ? 'Tamamlandı' : `${Math.floor((u.sent / u.size) * 100)}%`)}
-                  {!u.done && !u.error && (
-                    <button onClick={() => u.abort.abort()} className="ml-3 text-white/40 hover:text-red-400">
-                      İptal
-                    </button>
-                  )}
+              <span className="flex min-w-0 items-center gap-3">
+                <FileThumb file={f} />
+                <span className="min-w-0">
+                  <span className="block truncate text-white/80">{f.name}</span>
+                  <span className="block truncate text-xs text-white/40">📁 {f.folder_name || 'Ana klasör'}</span>
                 </span>
-              </div>
-              {!u.done && !u.error && (
-                <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
-                  <div className="h-full bg-accent-500 transition-all" style={{ width: `${(u.sent / u.size) * 100}%` }} />
-                </div>
-              )}
+              </span>
+              <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
+                <span className="text-white/40">{formatBytes(f.size_bytes)}</span>
+                <span className="hidden text-white/30 sm:inline">{new Date(f.created_at).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}</span>
+                <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
+              </span>
             </div>
           ))}
         </div>
       )}
 
+      {view === 'folders' && (
       <div
         className={`card min-h-[240px] p-2 transition ${dragging ? 'border-accent-500 bg-accent-500/5' : ''}`}
       >
@@ -395,30 +420,35 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
           </div>
         ))}
       </div>
+      )}
       <PanelFilePreview file={preview} onClose={() => setPreview(null)} />
     </div>
   );
 }
 
+type Delivery = PanelFile & { review_status: 'pending' | 'approved' | 'revision' | null; review_note: string | null; reviewed_at: string | null };
+
 // Onaylı müşteri: kendi yükledikleri ve Proces Media'nın teslim ettikleri iki ayrı sekmede.
+// Sekme adresteki ?tab=teslim ile de seçilir (menüdeki alt maddeler buraya gelir).
 function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
   const { token } = useAuth();
-  const [tab, setTab] = useState<'uploads' | 'deliveries'>('uploads');
-  const [deliveries, setDeliveries] = useState<PanelFile[] | null>(null);
+  const params = useSearchParams();
+  const router = useRouter();
+  const tab = params.get('tab') === 'teslim' ? 'deliveries' : 'uploads';
+  const setTab = (t: 'uploads' | 'deliveries') => router.replace(t === 'deliveries' ? '/panel?tab=teslim' : '/panel', { scroll: false });
+  const [deliveries, setDeliveries] = useState<Delivery[] | null>(null);
   const [preview, setPreview] = useState<PanelFile | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
 
-  useEffect(() => {
+  const loadDeliveries = useCallback(() => {
     if (!token) return;
-    apiFetch<{ files: PanelFile[] }>('/api/panel/deliveries', { token })
-      .then((d) => {
-        setDeliveries(d.files);
-        // Yeni teslim varsa doğrudan o sekmeyi aç.
-        if (d.files.length && new URLSearchParams(window.location.search).get('tab') === 'teslim') setTab('deliveries');
-      })
+    apiFetch<{ files: Delivery[] }>('/api/panel/deliveries', { token })
+      .then((d) => setDeliveries(d.files))
       .catch(() => setDeliveries([]));
   }, [token]);
+  useEffect(loadDeliveries, [loadDeliveries]);
 
+  const waiting = deliveries?.filter((d) => d.review_status === 'pending').length || 0;
   const tabBtn = (active: boolean) =>
     `rounded-full border px-5 py-2 text-sm transition ${
       active ? 'border-accent-500 bg-accent-500/15 text-white' : 'border-white/15 text-white/60 hover:border-white/30'
@@ -430,6 +460,7 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
         <button onClick={() => setTab('uploads')} className={tabBtn(tab === 'uploads')}>Yüklediklerim</button>
         <button onClick={() => setTab('deliveries')} className={tabBtn(tab === 'deliveries')}>
           Teslim edilenler{deliveries?.length ? ` (${deliveries.length})` : ''}
+          {waiting > 0 && <span className="ml-2 rounded-full bg-accent-500 px-2 py-0.5 text-[10px] text-white">{waiting} onay bekliyor</span>}
         </button>
       </div>
       {tab === 'uploads' ? (
@@ -443,26 +474,93 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
           {!!deliveries?.length && (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {deliveries.map((f) => (
-                <div key={f.id} className="overflow-hidden rounded-xl bg-white/[0.04]">
-                  <button onClick={() => setPreview(f)} className="block w-full" title="İzle">
-                    <FileThumb file={f} className="aspect-video w-full !rounded-none" />
-                  </button>
-                  <div className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
-                    <span className="min-w-0">
-                      <span className="block truncate text-paper">{f.name}</span>
-                      <span className="text-xs text-white/40">
-                        {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
-                      </span>
-                    </span>
-                    <a href={f.download_url} className="btn-noir shrink-0 !px-4 !py-2 text-xs">İndir</a>
-                  </div>
-                </div>
+                <DeliveryCard key={f.id} f={f} onPreview={() => setPreview(f)} onReviewed={loadDeliveries} />
               ))}
             </div>
           )}
         </div>
       )}
       <PanelFilePreview file={preview} onClose={closePreview} />
+    </div>
+  );
+}
+
+function DeliveryCard({ f, onPreview, onReviewed }: { f: Delivery; onPreview: () => void; onReviewed: () => void }) {
+  const { token } = useAuth();
+  const [mode, setMode] = useState<'idle' | 'revision'>('idle');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function review(action: 'approve' | 'revision') {
+    if (action === 'approve' && !confirm(`"${f.name}" teslimini onaylıyor musunuz?`)) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiFetch(`/api/panel/deliveries/${f.id}/review`, { method: 'POST', token, body: { action, note } });
+      setMode('idle');
+      setNote('');
+      onReviewed();
+    } catch (e) {
+      setErr(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col overflow-hidden rounded-xl bg-white/[0.04]">
+      <button onClick={onPreview} className="block w-full" title="İzle">
+        <FileThumb file={f} className="aspect-video w-full !rounded-none" />
+      </button>
+      <div className="flex items-center justify-between gap-3 px-4 pt-3 text-sm">
+        <span className="min-w-0">
+          <span className="block truncate text-paper">{f.name}</span>
+          <span className="text-xs text-white/40">
+            {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
+          </span>
+        </span>
+        <a href={f.download_url} className="btn-noir-outline shrink-0 !px-4 !py-2 text-xs">İndir</a>
+      </div>
+      <div className="mt-auto space-y-2 p-4 pt-3 text-sm">
+        {f.review_status === 'approved' && <p className="rounded-lg bg-green-500/10 px-3 py-2 text-green-400">✓ Onayladınız</p>}
+        {f.review_status === 'revision' && (
+          <div className="rounded-lg bg-yellow-400/10 px-3 py-2 text-yellow-300">
+            <p className="font-semibold">Düzeltme istediniz</p>
+            {f.review_note && <p className="mt-0.5 whitespace-pre-line text-xs text-yellow-100/80">{f.review_note}</p>}
+          </div>
+        )}
+        {f.review_status !== 'approved' && mode === 'idle' && (
+          <div className="flex gap-2">
+            <button disabled={busy} onClick={() => review('approve')} className="btn-noir flex-1 !py-2 text-xs disabled:opacity-50">
+              Onayla
+            </button>
+            <button disabled={busy} onClick={() => setMode('revision')} className="btn-noir-outline flex-1 !py-2 text-xs">
+              {f.review_status === 'revision' ? 'Yeni düzeltme iste' : 'Düzeltme iste'}
+            </button>
+          </div>
+        )}
+        {mode === 'revision' && (
+          <div className="space-y-2">
+            <textarea
+              autoFocus
+              rows={3}
+              maxLength={2000}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Neyin değişmesini istiyorsunuz? (örn. 0:45'teki yazı hatalı, müzik daha kısık olsun)"
+              className="input-field resize-none text-sm"
+            />
+            <div className="flex gap-2">
+              <button disabled={busy || !note.trim()} onClick={() => review('revision')} className="btn-noir flex-1 !py-2 text-xs disabled:opacity-50">
+                Düzeltme talebini gönder
+              </button>
+              <button onClick={() => setMode('idle')} className="btn-noir-outline !px-4 !py-2 text-xs">Vazgeç</button>
+            </div>
+          </div>
+        )}
+        {err && <p className="text-xs text-red-400">{err}</p>}
+      </div>
     </div>
   );
 }

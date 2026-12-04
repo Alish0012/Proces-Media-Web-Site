@@ -196,7 +196,7 @@ router.get('/clients/:userId/items', admin, async (req, res, next) => {
         [userId]
       ),
       db.query(
-        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at FROM panel_files
+        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at FROM panel_files
          WHERE user_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at DESC`,
         [userId]
       ),
@@ -251,8 +251,8 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
       origin: reqOrigin && reqOrigin.replace('://www.', '://') === origin ? reqOrigin : origin,
     });
     const { rows } = await db.query(
-      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by)
-       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5) RETURNING id`,
+      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by, review_status)
+       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5, 'pending') RETURNING id`,
       [userId, name, size, mimeType, req.user.id]
     );
     res.status(201).json({ uploadId: rows[0].id, uploadUrl });
@@ -315,6 +315,28 @@ router.delete('/deliveries/:id', admin, async (req, res, next) => {
     await db.query('UPDATE panel_files SET deleted_at = now() WHERE id = $1', [row.id]);
     await logEvent(row.user_id, 'delete_delivery', row.name);
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Sağ alttaki bildirimler: bekleyen istekler + son 14 günün teslim onay/düzeltme yanıtları.
+router.get('/notifications', admin, async (req, res, next) => {
+  try {
+    const [requests, reviews] = await Promise.all([
+      db.query(
+        `SELECT r.id, r.note, r.created_at, u.id AS user_id, u.name, u.email FROM panel_requests r
+         JOIN users u ON u.id = r.user_id WHERE r.status = 'pending' ORDER BY r.created_at`
+      ),
+      db.query(
+        `SELECT f.id, f.name AS file_name, f.review_status, f.review_note, f.reviewed_at, u.id AS user_id, u.name, u.email
+         FROM panel_files f JOIN users u ON u.id = f.user_id
+         WHERE f.kind = 'delivery' AND f.deleted_at IS NULL AND f.review_status IN ('approved', 'revision')
+           AND f.reviewed_at > now() - interval '14 days'
+         ORDER BY f.reviewed_at`
+      ),
+    ]);
+    res.json({ requests: requests.rows, reviews: reviews.rows });
   } catch (err) {
     next(err);
   }

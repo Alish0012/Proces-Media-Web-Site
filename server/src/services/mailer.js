@@ -139,7 +139,21 @@ async function sendPanelDeliveryEmail(toEmail, { fileName }) {
   });
 }
 
+async function sendPanelReviewNotification(ownerEmail, { name, email, fileName, approved, note }) {
+  await send({
+    to: ownerEmail,
+    subject: approved ? `Teslim onaylandı: ${name}` : `Düzeltme talebi: ${name}`,
+    html: `
+      <p><strong>${esc(name)}</strong> (${esc(email)}) teslim dosyasını ${approved ? '<strong>onayladı</strong>' : '<strong>düzeltme istedi</strong>'}:</p>
+      <p>${esc(fileName)}</p>
+      ${!approved && note ? `<p><strong>İstenen düzeltme:</strong><br>${esc(note).replace(/\n/g, '<br>')}</p>` : ''}
+      <p><a href="${config.webUrl}/panel">Müşteri Paneli'ni aç</a></p>
+    `,
+  });
+}
+
 module.exports = {
+  sendPanelReviewNotification,
   sendPanelDeliveryEmail,
   sendPasswordResetEmail,
   sendPurchaseConfirmationEmail,

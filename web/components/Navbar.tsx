@@ -16,6 +16,61 @@ const links = [
 ];
 
 const navText = 'text-xs uppercase tracking-[0.15em] text-white/70 transition hover:text-paper';
+
+// "Müşteri Paneli" alt maddeleri: müşteriye ve yöneticiye göre farklı.
+function panelLinks(isAdmin: boolean) {
+  return isAdmin
+    ? [
+        { href: '/panel', label: 'Müşteriler ve dosyalar', hint: 'Yüklenenler, teslim videoları' },
+        { href: '/yonetim?tab=panel', label: 'Bekleyen istekler', hint: 'Yükleme izni onayı' },
+      ]
+    : [
+        { href: '/panel', label: 'Dosya yükle', hint: 'Ham çekimlerinizi gönderin' },
+        { href: '/panel?tab=teslim', label: 'Teslim edilen videolar', hint: 'İzle, onayla veya düzeltme iste' },
+      ];
+}
+
+function PanelMenu() {
+  const { user } = useAuth();
+  const [open, setOpen] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  if (!user) return <Link href="/panel" className={navText}>Müşteri Paneli</Link>;
+  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+  const show = () => {
+    if (timer.current) clearTimeout(timer.current);
+    setOpen(true);
+  };
+  const hide = () => {
+    timer.current = setTimeout(() => setOpen(false), 150);
+  };
+  return (
+    <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
+      <Link href="/panel" className={`${navText} flex items-center gap-1`} onFocus={show}>
+        Müşteri Paneli <span className="text-[9px]">▾</span>
+      </Link>
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.15 }}
+            className="absolute left-1/2 top-full z-20 w-64 -translate-x-1/2 pt-3"
+          >
+            <div className="rounded-2xl bg-surface-card p-2 shadow-2xl shadow-black/50">
+              {panelLinks(isAdmin).map((l) => (
+                <Link key={l.href} href={l.href} onClick={() => setOpen(false)} className="block rounded-xl px-3 py-2.5 transition hover:bg-white/5">
+                  <span className="block text-sm text-paper">{l.label}</span>
+                  <span className="block text-xs text-white/40">{l.hint}</span>
+                </Link>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
 const menuItem = 'block w-full rounded-xl px-3 py-2 text-left text-sm text-white/70 transition hover:bg-white/5 hover:text-paper';
 
 function ProfileMenu() {
@@ -84,9 +139,13 @@ export default function Navbar() {
         </Link>
 
         <nav className="hidden items-center gap-8 md:flex">
-          {links.map((link) => (
-            <Link key={link.href} href={link.href} className={navText}>{link.label}</Link>
-          ))}
+          {links.map((link) =>
+            link.href === '/panel' ? (
+              <PanelMenu key={link.href} />
+            ) : (
+              <Link key={link.href} href={link.href} className={navText}>{link.label}</Link>
+            )
+          )}
         </nav>
 
         <div className="hidden shrink-0 items-center gap-5 md:flex">
@@ -120,6 +179,12 @@ export default function Navbar() {
               {links.map((link) => (
                 <Link key={link.href} href={link.href} onClick={close} className="text-white/80">{link.label}</Link>
               ))}
+              {user &&
+                panelLinks(user.role === 'admin' || user.role === 'super_admin').map((l) => (
+                  <Link key={l.href} href={l.href} onClick={close} className="-mt-2 pl-4 text-sm text-white/50">
+                    ↳ {l.label}
+                  </Link>
+                ))}
               <div className="border-t border-white/10" />
               {user ? (
                 <>

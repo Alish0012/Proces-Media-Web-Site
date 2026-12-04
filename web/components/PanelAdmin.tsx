@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
-import { formatBytes, uploadDelivery } from '@/lib/panelUpload';
+import { formatBytes } from '@/lib/panelUpload';
+import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 import UserProfileModal from '@/components/UserProfileModal';
 import { PANEL_REQUESTS_EVENT } from '@/components/AdminNotifier';
@@ -41,6 +42,8 @@ const eventText: Record<string, (d: string) => string> = {
   delete_folder: (d) => `klasör sildi: ${d}`,
   delivery: (d) => `için teslim yüklendi: ${d}`,
   delete_delivery: (d) => `teslim dosyası kaldırıldı: ${d}`,
+  delivery_approved: (d) => `teslimi onayladı: ${d}`,
+  delivery_revision: (d) => `düzeltme istedi: ${d}`,
 };
 
 // compact: menüdeki Müşteri Paneli sayfası için yalnızca müşteri listesi.
@@ -241,7 +244,7 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
                   <div className={`h-full ${pct > 90 ? 'bg-red-500' : 'bg-accent-500'}`} style={{ width: `${pct}%` }} />
                 </div>
                 {openClient?.id === c.user_id && (
-                  <ClientFiles userId={c.user_id} focus={openClient.focus} onChange={load} />
+                  <ClientFiles userId={c.user_id} userName={c.name} focus={openClient.focus} onChange={load} />
                 )}
               </div>
             );
@@ -270,15 +273,19 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
 }
 
 type TreeFolder = { id: number; parent_id: number | null; name: string };
-type TreeFile = PanelFile & { folder_id: number | null };
-type Up = { key: string; name: string; size: number; sent: number; error?: string; done?: boolean; abort: AbortController };
+type TreeFile = PanelFile & {
+  folder_id: number | null;
+  review_status?: 'pending' | 'approved' | 'revision' | null;
+  review_note?: string | null;
+  reviewed_at?: string | null;
+};
 
 // Bir müşterinin dosyaları iki bölüm halinde: müşterinin yükledikleri ve bizim teslim ettiklerimiz.
-function ClientFiles({ userId, focus, onChange }: { userId: number; focus: 'files' | 'delivery'; onChange: () => void }) {
+function ClientFiles({ userId, userName, focus, onChange }: { userId: number; userName: string; focus: 'files' | 'delivery'; onChange: () => void }) {
   const { token } = useAuth();
   const [data, setData] = useState<{ folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[] } | null>(null);
   const [preview, setPreview] = useState<TreeFile | null>(null);
-  const [ups, setUps] = useState<Up[]>([]);
+  const { uploads, enqueue } = useUploads();
   const [err, setErr] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const deliveryRef = useRef<HTMLDivElement>(null);
@@ -290,33 +297,31 @@ function ClientFiles({ userId, focus, onChange }: { userId: number; focus: 'file
       .catch(() => setData({ folders: [], files: [], deliveries: [] }));
   }, [userId, token]);
   useEffect(load, [load]);
+  useEffect(() => {
+    const onDone = (e: Event) => {
+      const t = (e as CustomEvent).detail;
+      if (t?.kind === 'delivery' && t.userId === userId) {
+        load();
+        onChange();
+      }
+    };
+    window.addEventListener(UPLOAD_DONE_EVENT, onDone);
+    return () => window.removeEventListener(UPLOAD_DONE_EVENT, onDone);
+  }, [load, onChange, userId]);
 
   useEffect(() => {
     if (focus === 'delivery' && data) deliveryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [focus, data]);
 
-  const patch = (key: string, p: Partial<Up>) => setUps((l) => l.map((u) => (u.key === key ? { ...u, ...p } : u)));
-
-  async function send(files: FileList | null) {
-    if (!files?.length || !token) return;
+  function send(files: FileList | null) {
+    if (!files?.length) return;
     setErr(null);
-    const queue = Array.from(files).map((file) => ({
-      file,
-      up: { key: `${Date.now()}-${Math.random()}`, name: file.name, size: file.size, sent: 0, abort: new AbortController() },
-    }));
-    setUps((l) => [...l, ...queue.map((q) => q.up)]);
-    for (const { file, up } of queue) {
-      try {
-        await uploadDelivery(file, userId, token, (sent) => patch(up.key, { sent }), up.abort.signal);
-        patch(up.key, { done: true, sent: file.size });
-      } catch (e) {
-        patch(up.key, { error: (e as Error).name === 'AbortError' ? 'İptal edildi' : e instanceof ApiError ? e.message : (e as Error).message });
-      }
-      load();
-      onChange();
-    }
+    enqueue(Array.from(files), { kind: 'delivery', userId, label: `Teslim → ${userName}` });
     if (input.current) input.current.value = '';
   }
+  const myUploads = uploads.filter(
+    (u) => u.target.kind === 'delivery' && u.target.userId === userId && (u.status === 'queued' || u.status === 'uploading' || u.status === 'paused')
+  );
 
   async function removeDelivery(f: TreeFile) {
     if (!confirm(`"${f.name}" teslim dosyası kaldırılsın mı? Müşteri artık göremez.`)) return;
@@ -386,45 +391,39 @@ function ClientFiles({ userId, focus, onChange }: { userId: number; focus: 'file
           <input ref={input} type="file" multiple hidden onChange={(e) => send(e.target.files)} />
         </div>
         <p className="mt-1 text-xs text-white/40">Buraya yüklediğiniz dosyaları müşteri panelinde &quot;Teslim edilenler&quot; bölümünde izleyip indirebilir ve e-posta ile haberdar edilir. Müşterinin kotasından düşmez.</p>
-        {ups.filter((u) => !u.done).length > 0 && (
-          <div className="mt-3 space-y-2">
-            {ups
-              .filter((u) => !u.done)
-              .map((u) => (
-                <div key={u.key} className="text-xs">
-                  <div className="flex justify-between gap-3">
-                    <span className="truncate text-white/70">{u.name}</span>
-                    <span className={u.error ? 'text-red-400' : 'text-white/40'}>
-                      {u.error || `%${Math.floor((u.sent / u.size) * 100)}`}
-                      {!u.error && (
-                        <button onClick={() => u.abort.abort()} className="ml-3 text-white/40 hover:text-red-400">İptal</button>
-                      )}
-                    </span>
-                  </div>
-                  {!u.error && (
-                    <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
-                      <div className="h-full bg-accent-500 transition-all" style={{ width: `${(u.sent / u.size) * 100}%` }} />
-                    </div>
-                  )}
-                </div>
-              ))}
-          </div>
+        {myUploads.length > 0 && (
+          <p className="mt-3 text-xs text-white/60">
+            {myUploads.length} dosya yükleniyor · sol alttaki kutudan duraklatıp devam ettirebilirsiniz.
+          </p>
         )}
         {err && <p className="mt-2 text-sm text-red-400">{err}</p>}
         {data.deliveries.length === 0 ? (
           <p className="mt-3 text-white/40">Henüz teslim edilen dosya yok.</p>
         ) : (
           <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {data.deliveries.map((f) =>
-              tile(
-                f,
-                <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>
-              )
-            )}
+            {data.deliveries.map((f) => (
+              <div key={`dl${f.id}`} className="space-y-1.5">
+                {tile(f, <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>)}
+                <ReviewBadge f={f} />
+              </div>
+            ))}
           </div>
         )}
       </div>
       <PanelFilePreview file={preview} onClose={closePreview} />
     </div>
   );
+}
+
+function ReviewBadge({ f }: { f: TreeFile }) {
+  if (f.review_status === 'approved')
+    return <p className="rounded-lg bg-green-500/10 px-3 py-1.5 text-xs text-green-400">✓ Müşteri onayladı</p>;
+  if (f.review_status === 'revision')
+    return (
+      <div className="rounded-lg bg-yellow-400/10 px-3 py-1.5 text-xs text-yellow-300">
+        <p className="font-semibold">Düzeltme istendi</p>
+        {f.review_note && <p className="mt-0.5 whitespace-pre-line text-yellow-100/80">{f.review_note}</p>}
+      </div>
+    );
+  return <p className="px-1 text-xs text-white/40">Müşteri onayı bekleniyor</p>;
 }

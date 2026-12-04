@@ -165,9 +165,53 @@ router.get('/deliveries', async (req, res, next) => {
     const client = await getClient(req.user.id);
     if (!client || client.status === 'pending' || client.status === 'rejected') return res.json({ files: [] });
     const { rows } = await db.query(
-      `SELECT id, name, size_bytes, mime_type, created_at FROM panel_files
+      `SELECT id, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at FROM panel_files
        WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
        ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ files: rows.map(links.withLinks) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Müşteri teslim dosyasını onaylar ya da düzeltme ister.
+router.post('/deliveries/:id/review', async (req, res, next) => {
+  try {
+    const action = req.body.action;
+    const note = String(req.body.note || '').trim().slice(0, 2000);
+    if (!['approve', 'revision'].includes(action)) return res.status(400).json({ error: 'İşlem geçersiz.' });
+    if (action === 'revision' && !note) return res.status(400).json({ error: 'Düzeltme için ne değişmesi gerektiğini yazın.' });
+    const { rows } = await db.query(
+      `UPDATE panel_files SET review_status = $1, review_note = $2, reviewed_at = now()
+       WHERE id = $3 AND user_id = $4 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
+       RETURNING name`,
+      [action === 'approve' ? 'approved' : 'revision', action === 'approve' ? null : note, Number(req.params.id), req.user.id]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Dosya bulunamadı.' });
+    await logEvent(req.user.id, action === 'approve' ? 'delivery_approved' : 'delivery_revision', action === 'approve' ? rows[0].name : `${rows[0].name}: ${note}`);
+    if (config.ownerEmail) {
+      const u = await db.query('SELECT name, email FROM users WHERE id = $1', [req.user.id]);
+      mailer
+        .sendPanelReviewNotification(config.ownerEmail, { ...u.rows[0], fileName: rows[0].name, approved: action === 'approve', note })
+        .catch((e) => console.error('Onay bildirimi gönderilemedi:', e.message));
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Müşterinin tüm yükledikleri (klasör adıyla birlikte, en yeniden eskiye).
+router.get('/all-files', requireApproved(), async (req, res, next) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT f.id, f.name, f.size_bytes, f.mime_type, f.created_at, f.folder_id, pf.name AS folder_name FROM panel_files f
+       LEFT JOIN panel_folders pf ON pf.id = f.folder_id
+       WHERE f.user_id = $1 AND f.kind = 'upload' AND f.status = 'ready' AND f.deleted_at IS NULL
+         AND (pf.id IS NULL OR pf.deleted_at IS NULL)
+       ORDER BY f.created_at DESC`,
       [req.user.id]
     );
     res.json({ files: rows.map(links.withLinks) });
@@ -243,6 +287,26 @@ router.post('/uploads', requireApproved({ upload: true }), async (req, res, next
       return res.status(400).json({ error: 'Dosya bilgisi geçersiz.' });
     }
     const folder = await resolveFolder(req, req.body.folderId);
+    // Aynı dosya (ad + boyut) daha önce yüklendiyse kullanıcı onay vermeden tekrar yüklenmez.
+    if (!req.body.force) {
+      const dup = await db.query(
+        `SELECT f.created_at, pf.name AS folder_name FROM panel_files f
+         LEFT JOIN panel_folders pf ON pf.id = f.folder_id
+         WHERE f.user_id = $1 AND f.kind = 'upload' AND f.deleted_at IS NULL AND f.name = $2 AND f.size_bytes = $3
+           AND (f.status = 'ready' OR f.created_at > now() - interval '1 day')
+         ORDER BY f.created_at DESC LIMIT 1`,
+        [req.user.id, name, size]
+      );
+      if (dup.rows[0]) {
+        const d = dup.rows[0];
+        const when = new Date(d.created_at).toLocaleDateString('tr-TR');
+        const where = d.folder_name ? `"${d.folder_name}" klasörüne` : 'ana klasöre';
+        return res.status(409).json({
+          error: `"${name}" dosyasını ${when} tarihinde ${where} zaten yüklediniz.`,
+          code: 'duplicate',
+        });
+      }
+    }
     const remaining = Number(req.client.quota_bytes) - (await usedBytes(req.user.id));
     if (size > remaining) return res.status(400).json({ error: `"${name}" için yeterli alanınız yok.` });
 
