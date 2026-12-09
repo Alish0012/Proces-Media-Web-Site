@@ -7,6 +7,7 @@ import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { CAMERA_MESSAGE, formatBytes, isCameraCapture } from '@/lib/panelUpload';
 import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
+import { PickedFile, fromDrop, fromInput } from '@/lib/folderFiles';
 import PanelAdmin from '@/components/PanelAdmin';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 
@@ -154,6 +155,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   const [preview, setPreview] = useState<FileItem | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -221,18 +223,49 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
     if (confirm(`"${f.name}" silinsin mi?`)) act(() => apiFetch(`/api/panel/files/${f.id}`, { method: 'DELETE', token }));
   };
 
-  function startUploads(files: FileList | File[]) {
-    if (!token) return;
-    const all = Array.from(files);
-    if (all.some(isCameraCapture)) setError(CAMERA_MESSAGE);
-    const ok = all.filter((f) => !isCameraCapture(f));
-    // Aynı dosya şu an zaten yükleniyorsa ikinci kez kuyruğa alma.
+  // Dosya ve klasörler: klasör yapısı mevcut klasörün altında aynen kurulur
+  // (aynı adlı klasör varsa yenisi açılmaz, içine eklenir).
+  async function startUploads(picked: PickedFile[]) {
+    if (!token || !picked.length) return;
+    setError(null);
+    if (picked.some((p) => isCameraCapture(p.file))) setError(CAMERA_MESSAGE);
     const active = uploads.filter((u) => u.status === 'queued' || u.status === 'uploading' || u.status === 'paused');
-    const fresh = ok.filter((f) => !active.some((u) => u.name === f.name && u.size === f.size));
-    if (fresh.length < ok.length) setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
-    if (!fresh.length) return;
-    const label = items?.path.length ? items.path[items.path.length - 1].name : 'Ana klasör';
-    enqueue(fresh, { kind: 'panel', folderId, label });
+    const ok = picked.filter(
+      (p) => !isCameraCapture(p.file) && !active.some((u) => u.name === p.file.name && u.size === p.file.size)
+    );
+    if (ok.length < picked.length && !picked.some((p) => isCameraCapture(p.file)))
+      setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
+    if (!ok.length) return;
+
+    const base = items?.path.map((p) => p.name) || [];
+    const folderIds = new Map<string, number | null>([['', folderId]]);
+    const groups = new Map<string, File[]>();
+    try {
+      for (const p of ok) {
+        let parentKey = '';
+        for (const dir of p.dirs) {
+          const key = parentKey ? `${parentKey}/${dir}` : dir;
+          if (!folderIds.has(key)) {
+            const d = await apiFetch<{ folder: Folder }>('/api/panel/folders', {
+              method: 'POST',
+              token,
+              body: { name: dir, parentId: folderIds.get(parentKey), reuse: true },
+            });
+            folderIds.set(key, d.folder.id);
+          }
+          parentKey = key;
+        }
+        groups.set(parentKey, [...(groups.get(parentKey) || []), p.file]);
+      }
+    } catch (err) {
+      setError(errMsg(err));
+      return;
+    }
+    if (folderIds.size > 1) load();
+    for (const [key, files] of groups) {
+      const label = [...(base.length ? base : ['Ana klasör']), ...(key ? key.split('/') : [])].join(' / ');
+      enqueue(files, { kind: 'panel', folderId: folderIds.get(key) ?? null, label });
+    }
   }
 
   const canUpload = me.uploadEnabled;
@@ -252,7 +285,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (canUpload && e.dataTransfer.files.length) startUploads(e.dataTransfer.files);
+        if (canUpload && e.dataTransfer.items.length) fromDrop(e.dataTransfer).then(startUploads);
       }}
     >
       <div className="card p-5">
@@ -304,6 +337,9 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
           </button>
           {canUpload && (
             <>
+              <button onClick={() => folderInput.current?.click()} className="btn-noir-outline !px-5 !py-2.5 text-sm">
+                Klasör yükle
+              </button>
               <button onClick={() => fileInput.current?.click()} className="btn-noir !px-5 !py-2.5 text-sm">
                 Dosya yükle
               </button>
@@ -313,7 +349,18 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
                 multiple
                 hidden
                 onChange={(e) => {
-                  if (e.target.files?.length) startUploads(e.target.files);
+                  if (e.target.files?.length) startUploads(fromInput(e.target.files));
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={folderInput}
+                type="file"
+                multiple
+                hidden
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                onChange={(e) => {
+                  if (e.target.files?.length) startUploads(fromInput(e.target.files));
                   e.target.value = '';
                 }}
               />
@@ -375,7 +422,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
       >
         {items && items.folders.length === 0 && items.files.length === 0 && (
           <p className="p-10 text-center text-white/40">
-            {canUpload ? 'Bu klasör boş. Dosyaları buraya sürükleyip bırakabilirsiniz.' : 'Bu klasör boş.'}
+            {canUpload ? 'Bu klasör boş. Dosyaları veya klasörleri buraya sürükleyip bırakabilirsiniz.' : 'Bu klasör boş.'}
           </p>
         )}
         {items?.folders.map((f) => (
@@ -426,7 +473,19 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   );
 }
 
-type Delivery = PanelFile & { review_status: 'pending' | 'approved' | 'revision' | null; review_note: string | null; reviewed_at: string | null };
+type Delivery = PanelFile & {
+  review_status: 'pending' | 'approved' | 'revision' | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  group_name: string | null;
+};
+
+// Teslimleri klasörüne göre grupla (klasörsüz olanlar en üstte).
+function groupDeliveries(list: Delivery[]) {
+  const map = new Map<string, Delivery[]>();
+  for (const d of list) map.set(d.group_name || '', [...(map.get(d.group_name || '') || []), d]);
+  return [...map.entries()].sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : 0));
+}
 
 // Onaylı müşteri: kendi yükledikleri ve Proces Media'nın teslim ettikleri iki ayrı sekmede.
 // Sekme adresteki ?tab=teslim ile de seçilir (menüdeki alt maddeler buraya gelir).
@@ -447,6 +506,17 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
       .catch(() => setDeliveries([]));
   }, [token]);
   useEffect(loadDeliveries, [loadDeliveries]);
+  // Yeni teslim dosyası gelince sayfa yenilenmeden görünsün: sekme açıkken 20 sn'de bir,
+  // sekmeye geri dönülünce hemen kontrol et.
+  useEffect(() => {
+    const tick = () => document.visibilityState === 'visible' && loadDeliveries();
+    const timer = setInterval(tick, 20_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [loadDeliveries]);
 
   const waiting = deliveries?.filter((d) => d.review_status === 'pending').length || 0;
   const tabBtn = (active: boolean) =>
@@ -472,9 +542,20 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
             <p className="p-10 text-center text-white/40">Projeniz tamamlandığında teslim dosyalarınız burada görünecek.</p>
           )}
           {!!deliveries?.length && (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {deliveries.map((f) => (
-                <DeliveryCard key={f.id} f={f} onPreview={() => setPreview(f)} onReviewed={loadDeliveries} />
+            <div className="space-y-8">
+              {groupDeliveries(deliveries).map(([group, list]) => (
+                <div key={group || '_'}>
+                  {group && (
+                    <p className="mb-3 flex items-center gap-2 font-semibold text-paper">
+                      <span>📁</span> {group} <span className="text-sm font-normal text-white/40">({list.length})</span>
+                    </p>
+                  )}
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {list.map((f) => (
+                      <DeliveryCard key={f.id} f={f} onPreview={() => setPreview(f)} onReviewed={loadDeliveries} />
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
           )}

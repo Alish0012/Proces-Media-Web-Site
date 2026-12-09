@@ -165,7 +165,7 @@ router.get('/deliveries', async (req, res, next) => {
     const client = await getClient(req.user.id);
     if (!client || client.status === 'pending' || client.status === 'rejected') return res.json({ files: [] });
     const { rows } = await db.query(
-      `SELECT id, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at FROM panel_files
+      `SELECT id, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name FROM panel_files
        WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
        ORDER BY created_at DESC`,
       [req.user.id]
@@ -225,6 +225,15 @@ router.post('/folders', requireApproved(), async (req, res, next) => {
     const name = cleanName(req.body.name);
     if (!name) return res.status(400).json({ error: 'Klasör adı gerekli.' });
     const parent = await resolveFolder(req, req.body.parentId);
+    // Klasör yüklemede aynı adlı klasör zaten varsa yenisi açılmaz, mevcut olan kullanılır.
+    if (req.body.reuse) {
+      const { rows: existing } = await db.query(
+        `SELECT id, name, created_at FROM panel_folders
+         WHERE user_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name = $3 AND deleted_at IS NULL LIMIT 1`,
+        [req.user.id, parent.id, name]
+      );
+      if (existing[0]) return res.json({ folder: existing[0] });
+    }
     const created = await drive.createFolder(name, parent.driveId);
     const { rows } = await db.query(
       `INSERT INTO panel_folders (user_id, parent_id, name, drive_folder_id) VALUES ($1, $2, $3, $4)

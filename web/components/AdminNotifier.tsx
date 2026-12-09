@@ -27,7 +27,7 @@ type Toast = {
 };
 
 const SEEN_KEY = 'pm_seen_panel_notifications';
-const POLL_MS = 30_000;
+const POLL_MS = 15_000;
 export const PANEL_REQUESTS_EVENT = 'pm:panel-requests';
 
 const readSeen = (): string[] => {

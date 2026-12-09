@@ -9,7 +9,7 @@ import { UploadTask, uploadDelivery, uploadToPanel } from '@/lib/panelUpload';
 // kullanıcı başka sayfaya geçse de yükleme sürer ve köşedeki kutudan izlenir.
 export type UploadTarget =
   | { kind: 'panel'; folderId: number | null; label: string }
-  | { kind: 'delivery'; userId: number; label: string };
+  | { kind: 'delivery'; userId: number; label: string; groupName?: string | null };
 
 export type UploadItem = {
   key: string;
@@ -67,7 +67,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       };
       try {
         if (job.target.kind === 'panel') await uploadToPanel(job.file, job.target.folderId, t, opts);
-        else await uploadDelivery(job.file, job.target.userId, t, opts);
+        else await uploadDelivery(job.file, job.target.userId, t, opts, job.target.groupName);
         patch(job.key, { status: 'done', sent: job.file.size });
         window.dispatchEvent(new CustomEvent(UPLOAD_DONE_EVENT, { detail: job.target }));
       } catch (err) {

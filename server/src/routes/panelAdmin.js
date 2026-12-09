@@ -196,7 +196,7 @@ router.get('/clients/:userId/items', admin, async (req, res, next) => {
         [userId]
       ),
       db.query(
-        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at FROM panel_files
+        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name FROM panel_files
          WHERE user_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at DESC`,
         [userId]
       ),
@@ -231,6 +231,27 @@ async function deliveryFolder(userId) {
   return created.id;
 }
 
+// Teslim klasörü (ör. "Düğün Teslim"): Drive'da "Teslim Edilenler/<ad>" olarak bir kez açılır.
+async function deliveryGroupFolder(userId, groupName) {
+  const base = await deliveryFolder(userId);
+  if (!groupName) return base;
+  const { rows } = await db.query(
+    'SELECT drive_folder_id FROM panel_delivery_groups WHERE user_id = $1 AND name = $2',
+    [userId, groupName]
+  );
+  if (rows[0]) {
+    const f = await drive.getFile(rows[0].drive_folder_id).catch(() => null);
+    if (f && !f.trashed && (f.parents || []).includes(base)) return rows[0].drive_folder_id;
+  }
+  const created = await drive.createFolder(groupName, base);
+  await db.query(
+    `INSERT INTO panel_delivery_groups (user_id, name, drive_folder_id) VALUES ($1, $2, $3)
+     ON CONFLICT (user_id, name) DO UPDATE SET drive_folder_id = EXCLUDED.drive_folder_id`,
+    [userId, groupName, created.id]
+  );
+  return created.id;
+}
+
 router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
   try {
     const userId = Number(req.params.userId);
@@ -240,7 +261,8 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
     if (!name || !Number.isSafeInteger(size) || size <= 0) {
       return res.status(400).json({ error: 'Dosya bilgisi geçersiz.' });
     }
-    const parentId = await deliveryFolder(userId);
+    const groupName = cleanName(req.body.groupName) || null;
+    const parentId = await deliveryGroupFolder(userId, groupName);
     const origin = config.webUrl.replace(/\/$/, '');
     const reqOrigin = req.get('origin');
     const uploadUrl = await drive.createResumableSession({
@@ -251,9 +273,9 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
       origin: reqOrigin && reqOrigin.replace('://www.', '://') === origin ? reqOrigin : origin,
     });
     const { rows } = await db.query(
-      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by, review_status)
-       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5, 'pending') RETURNING id`,
-      [userId, name, size, mimeType, req.user.id]
+      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by, review_status, group_name)
+       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5, 'pending', $6) RETURNING id`,
+      [userId, name, size, mimeType, req.user.id, groupName]
     );
     res.status(201).json({ uploadId: rows[0].id, uploadUrl });
   } catch (err) {
@@ -264,8 +286,10 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
 router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
   try {
     const { rows } = await db.query(
-      `SELECT f.*, c.delivery_folder_id, u.email, u.name AS user_name FROM panel_files f
+      `SELECT f.*, COALESCE(g.drive_folder_id, c.delivery_folder_id) AS delivery_folder_id, u.email, u.name AS user_name
+       FROM panel_files f
        JOIN panel_clients c ON c.user_id = f.user_id JOIN users u ON u.id = f.user_id
+       LEFT JOIN panel_delivery_groups g ON g.user_id = f.user_id AND g.name = f.group_name
        WHERE f.id = $1 AND f.kind = 'delivery' AND f.status = 'uploading' AND f.deleted_at IS NULL`,
       [Number(req.params.id)]
     );
@@ -286,10 +310,19 @@ router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
       file.mimeType || row.mime_type,
       row.id,
     ]);
-    await logEvent(row.user_id, 'delivery', row.name);
-    mailer
-      .sendPanelDeliveryEmail(row.email, { fileName: row.name })
-      .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+    await logEvent(row.user_id, 'delivery', row.group_name ? `${row.group_name} / ${row.name}` : row.name);
+    // Klasör halinde çok dosya teslim edilince müşteriye dosya başına e-posta gitmesin:
+    // son 10 dakikada başka teslim tamamlandıysa e-posta atlanır.
+    const recent = await db.query(
+      `SELECT 1 FROM panel_files WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready'
+         AND id <> $2 AND created_at > now() - interval '10 minutes' LIMIT 1`,
+      [row.user_id, row.id]
+    );
+    if (!recent.rows[0]) {
+      mailer
+        .sendPanelDeliveryEmail(row.email, { fileName: row.group_name || row.name })
+        .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+    }
     res.json({ ok: true });
   } catch (err) {
     if (err.code === '23505') return res.status(400).json({ error: 'Bu dosya zaten kayıtlı.' });

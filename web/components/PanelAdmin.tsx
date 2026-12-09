@@ -5,6 +5,7 @@ import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { formatBytes } from '@/lib/panelUpload';
 import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
+import { PickedFile, fromDrop, fromInput } from '@/lib/folderFiles';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 import UserProfileModal from '@/components/UserProfileModal';
 import { PANEL_REQUESTS_EVENT } from '@/components/AdminNotifier';
@@ -278,6 +279,7 @@ type TreeFile = PanelFile & {
   review_status?: 'pending' | 'approved' | 'revision' | null;
   review_note?: string | null;
   reviewed_at?: string | null;
+  group_name?: string | null;
 };
 
 // Bir müşterinin dosyaları iki bölüm halinde: müşterinin yükledikleri ve bizim teslim ettiklerimiz.
@@ -289,6 +291,8 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
   const [err, setErr] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const deliveryRef = useRef<HTMLDivElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
   const closePreview = useCallback(() => setPreview(null), []);
 
   const load = useCallback(() => {
@@ -308,16 +312,36 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
     window.addEventListener(UPLOAD_DONE_EVENT, onDone);
     return () => window.removeEventListener(UPLOAD_DONE_EVENT, onDone);
   }, [load, onChange, userId]);
+  // Müşteri onay/düzeltme verdiğinde (bildirim kontrolü değişiklik yakalayınca) sayfa
+  // yenilenmeden teslim kartları güncellenir.
+  useEffect(() => {
+    window.addEventListener(PANEL_REQUESTS_EVENT, load);
+    return () => window.removeEventListener(PANEL_REQUESTS_EVENT, load);
+  }, [load]);
 
   useEffect(() => {
     if (focus === 'delivery' && data) deliveryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [focus, data]);
 
-  function send(files: FileList | null) {
-    if (!files?.length) return;
+  // Dosyalar tek tek, klasörler "Teslim Edilenler/<klasör>" altında gruplanarak gönderilir.
+  function send(picked: PickedFile[]) {
+    if (!picked.length) return;
     setErr(null);
-    enqueue(Array.from(files), { kind: 'delivery', userId, label: `Teslim → ${userName}` });
+    const groups = new Map<string, File[]>();
+    for (const p of picked) {
+      const key = p.dirs.join(' - ');
+      groups.set(key, [...(groups.get(key) || []), p.file]);
+    }
+    for (const [group, files] of groups) {
+      enqueue(files, {
+        kind: 'delivery',
+        userId,
+        groupName: group || null,
+        label: `Teslim → ${userName}${group ? ` / ${group}` : ''}`,
+      });
+    }
     if (input.current) input.current.value = '';
+    if (folderInput.current) folderInput.current.value = '';
   }
   const myUploads = uploads.filter(
     (u) => u.target.kind === 'delivery' && u.target.userId === userId && (u.status === 'queued' || u.status === 'uploading' || u.status === 'paused')
@@ -384,13 +408,43 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
         {!data.folders.length && !data.files.length ? <p className="text-white/40">Henüz dosya yüklemedi.</p> : render(null, 0)}
       </div>
 
-      <div ref={deliveryRef} className={`rounded-xl border p-4 ${focus === 'delivery' ? 'border-accent-500/50 bg-accent-500/[0.04]' : 'border-white/10 bg-white/[0.03]'}`}>
+      <div
+        ref={deliveryRef}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          fromDrop(e.dataTransfer).then(send);
+        }}
+        className={`rounded-xl border p-4 transition ${
+          dragging
+            ? 'border-accent-500 bg-accent-500/10'
+            : focus === 'delivery'
+              ? 'border-accent-500/50 bg-accent-500/[0.04]'
+              : 'border-white/10 bg-white/[0.03]'
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="font-semibold text-paper">Teslim edilenler ({data.deliveries.length})</p>
-          <button onClick={() => input.current?.click()} className="btn-noir !px-4 !py-2 text-sm">Teslim videosu yükle</button>
-          <input ref={input} type="file" multiple hidden onChange={(e) => send(e.target.files)} />
+          <div className="flex gap-2">
+            <button onClick={() => folderInput.current?.click()} className="btn-noir-outline !px-4 !py-2 text-sm">Klasör yükle</button>
+            <button onClick={() => input.current?.click()} className="btn-noir !px-4 !py-2 text-sm">Teslim videosu yükle</button>
+          </div>
+          <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && send(fromInput(e.target.files))} />
+          <input
+            ref={folderInput}
+            type="file"
+            multiple
+            hidden
+            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+            onChange={(e) => e.target.files && send(fromInput(e.target.files))}
+          />
         </div>
-        <p className="mt-1 text-xs text-white/40">Buraya yüklediğiniz dosyaları müşteri panelinde &quot;Teslim edilenler&quot; bölümünde izleyip indirebilir ve e-posta ile haberdar edilir. Müşterinin kotasından düşmez.</p>
+        <p className="mt-1 text-xs text-white/40">Dosya veya klasörleri buraya sürükleyip bırakabilirsiniz. Buraya yüklediğiniz dosyaları müşteri panelinde &quot;Teslim edilenler&quot; bölümünde izleyip indirebilir ve e-posta ile haberdar edilir. Müşterinin kotasından düşmez.</p>
         {myUploads.length > 0 && (
           <p className="mt-3 text-xs text-white/60">
             {myUploads.length} dosya yükleniyor · sol alttaki kutudan duraklatıp devam ettirebilirsiniz.
@@ -400,13 +454,24 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
         {data.deliveries.length === 0 ? (
           <p className="mt-3 text-white/40">Henüz teslim edilen dosya yok.</p>
         ) : (
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {data.deliveries.map((f) => (
-              <div key={`dl${f.id}`} className="space-y-1.5">
-                {tile(f, <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>)}
-                <ReviewBadge f={f} />
-              </div>
-            ))}
+          <div className="mt-3 space-y-5">
+            {[...new Set(data.deliveries.map((f) => f.group_name || ''))]
+              .sort((a, b) => (a === '' ? -1 : b === '' ? 1 : 0))
+              .map((group) => (
+                <div key={group || '_'}>
+                  {group && <p className="mb-2 text-sm font-semibold text-paper">📁 {group}</p>}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                    {data.deliveries
+                      .filter((f) => (f.group_name || '') === group)
+                      .map((f) => (
+                        <div key={`dl${f.id}`} className="space-y-1.5">
+                          {tile(f, <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>)}
+                          <ReviewBadge f={f} />
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              ))}
           </div>
         )}
       </div>

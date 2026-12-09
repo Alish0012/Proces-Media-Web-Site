@@ -82,13 +82,13 @@ export function uploadToPanel(file: File, folderId: number | null, token: string
 }
 
 // Yönetici: müşteriye teslim dosyası yükler (müşterinin "Teslim edilenler" bölümüne).
-export function uploadDelivery(file: File, userId: number, token: string, opts: Common) {
+export function uploadDelivery(file: File, userId: number, token: string, opts: Common, groupName?: string | null) {
   return uploadResumable({
     file,
     token,
     ...opts,
     startPath: `/api/panel-admin/clients/${userId}/deliveries`,
-    startBody: {},
+    startBody: { groupName: groupName || null },
     completePath: (id) => `/api/panel-admin/deliveries/${id}/complete`,
     cancelPath: (id) => `/api/panel-admin/deliveries/${id}`,
   });
