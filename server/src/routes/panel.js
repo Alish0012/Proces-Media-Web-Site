@@ -119,11 +119,28 @@ router.post('/request', async (req, res, next) => {
   }
 });
 
+// Klasörlerin (alt klasörler dahil) dosya sayısı ve toplam boyutu: id → { count, bytes }
+async function folderStats(userId) {
+  const { rows } = await db.query(
+    `WITH RECURSIVE t AS (
+       SELECT id AS root, id FROM panel_folders WHERE user_id = $1 AND deleted_at IS NULL
+       UNION ALL
+       SELECT t.root, c.id FROM panel_folders c JOIN t ON c.parent_id = t.id WHERE c.deleted_at IS NULL
+     )
+     SELECT t.root, count(f.id)::int AS count, COALESCE(sum(f.size_bytes), 0)::bigint AS bytes FROM t
+     LEFT JOIN panel_files f ON f.folder_id = t.id AND f.status = 'ready' AND f.deleted_at IS NULL AND f.kind = 'upload'
+     GROUP BY t.root`,
+    [userId]
+  );
+  return new Map(rows.map((r) => [r.root, { count: r.count, bytes: Number(r.bytes) }]));
+}
+
 // Bir klasörün içeriği (alt klasörler + dosyalar) ve kök'e kadar yol.
 router.get('/items', requireApproved(), async (req, res, next) => {
   try {
     const folder = await resolveFolder(req, req.query.folder);
-    const [folders, files] = await Promise.all([
+    const [stats, folders, files] = await Promise.all([
+      folderStats(req.user.id),
       db.query(
         `SELECT id, name, created_at FROM panel_folders
          WHERE user_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL ORDER BY name`,
@@ -151,7 +168,12 @@ router.get('/items', requireApproved(), async (req, res, next) => {
     }
     res.json({
       path,
-      folders: folders.rows,
+      folders: folders.rows.map((f) => ({
+        ...f,
+        file_count: stats.get(f.id)?.count || 0,
+        size_bytes: stats.get(f.id)?.bytes || 0,
+        zip_url: links.zipUrl({ uid: req.user.id, kind: 'folder', folderId: f.id }),
+      })),
       files: files.rows.map(links.withLinks),
     });
   } catch (err) {
@@ -165,42 +187,56 @@ router.get('/deliveries', async (req, res, next) => {
     const client = await getClient(req.user.id);
     if (!client || client.status === 'pending' || client.status === 'rejected') return res.json({ files: [] });
     const { rows } = await db.query(
-      `SELECT id, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name FROM panel_files
+      `SELECT id, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name, sub_path FROM panel_files
        WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
        ORDER BY created_at DESC`,
       [req.user.id]
     );
-    res.json({ files: rows.map(links.withLinks) });
+    res.json({ files: rows.map(links.withLinks), groups: links.groupLinks(req.user.id, rows) });
   } catch (err) {
     next(err);
   }
 });
 
-// Müşteri teslim dosyasını onaylar ya da düzeltme ister.
-router.post('/deliveries/:id/review', async (req, res, next) => {
+// Müşteri teslimi onaylar ya da düzeltme ister. group verilirse klasörün tamamı için tek yanıt.
+async function reviewDelivery(req, res, next, { id = null, group = null }) {
   try {
     const action = req.body.action;
     const note = String(req.body.note || '').trim().slice(0, 2000);
     if (!['approve', 'revision'].includes(action)) return res.status(400).json({ error: 'İşlem geçersiz.' });
     if (action === 'revision' && !note) return res.status(400).json({ error: 'Düzeltme için ne değişmesi gerektiğini yazın.' });
+    const approved = action === 'approve';
     const { rows } = await db.query(
       `UPDATE panel_files SET review_status = $1, review_note = $2, reviewed_at = now()
-       WHERE id = $3 AND user_id = $4 AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
+       WHERE user_id = $3 AND ${group !== null ? 'group_name' : 'id'} = $4
+         AND kind = 'delivery' AND status = 'ready' AND deleted_at IS NULL
        RETURNING name`,
-      [action === 'approve' ? 'approved' : 'revision', action === 'approve' ? null : note, Number(req.params.id), req.user.id]
+      [approved ? 'approved' : 'revision', approved ? null : note, req.user.id, group !== null ? group : id]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Dosya bulunamadı.' });
-    await logEvent(req.user.id, action === 'approve' ? 'delivery_approved' : 'delivery_revision', action === 'approve' ? rows[0].name : `${rows[0].name}: ${note}`);
+    const title = group !== null ? `${group} (${rows.length} dosya)` : rows[0].name;
+    await logEvent(req.user.id, approved ? 'delivery_approved' : 'delivery_revision', approved ? title : `${title}: ${note}`);
     if (config.ownerEmail) {
       const u = await db.query('SELECT name, email FROM users WHERE id = $1', [req.user.id]);
       mailer
-        .sendPanelReviewNotification(config.ownerEmail, { ...u.rows[0], fileName: rows[0].name, approved: action === 'approve', note })
+        .sendPanelReviewNotification(config.ownerEmail, { ...u.rows[0], fileName: title, approved, note })
         .catch((e) => console.error('Onay bildirimi gönderilemedi:', e.message));
     }
     res.json({ ok: true });
   } catch (err) {
     next(err);
   }
+}
+
+router.post('/deliveries/review-group', (req, res, next) => {
+  const group = String(req.body.group || '');
+  if (!group) return res.status(400).json({ error: 'Klasör belirtilmedi.' });
+  return reviewDelivery(req, res, next, { group });
+});
+router.post('/deliveries/:id/review', (req, res, next) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(404).json({ error: 'Dosya bulunamadı.' });
+  return reviewDelivery(req, res, next, { id });
 });
 
 // Müşterinin tüm yükledikleri (klasör adıyla birlikte, en yeniden eskiye).

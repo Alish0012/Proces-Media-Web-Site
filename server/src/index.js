@@ -9,7 +9,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const config = require('./config');
 const { errorHandler } = require('./middleware/errorHandler');
-const { apiLimiter, authLimiter } = require('./middleware/rateLimit');
+const { apiLimiter, authLimiter, panelLimiter } = require('./middleware/rateLimit');
 
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
@@ -97,8 +97,8 @@ app.use('/api/promo/validate', authLimiter);
 app.use('/api/promo', promoRoutes);
 app.use('/api/portfolio', portfolioRoutes);
 app.use('/api/profiles', profileRoutes);
-app.use('/api/panel', panelRoutes);
-app.use('/api/panel-admin', panelAdminRoutes);
+app.use('/api/panel', panelLimiter, panelRoutes);
+app.use('/api/panel-admin', panelLimiter, panelAdminRoutes);
 app.use('/api/images', imageRoutes);
 
 // Kurulu eklenti (Premiere Pro CEP paneli) bu uca file:// kökeninden erişir —

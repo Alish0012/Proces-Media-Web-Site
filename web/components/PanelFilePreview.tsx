@@ -39,13 +39,31 @@ export function FileThumb({ file, className = 'h-12 w-16' }: { file: PanelFile; 
 }
 
 // Tam ekran önizleme: görsel, video, ses oynatılır; diğer türler için indirme.
-export default function PanelFilePreview({ file, onClose }: { file: PanelFile | null; onClose: () => void }) {
+export default function PanelFilePreview({
+  file,
+  onClose,
+  onPrev,
+  onNext,
+  position,
+}: {
+  file: PanelFile | null;
+  onClose: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  position?: string;
+}) {
   useEffect(() => {
     if (!file) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+      // Oynatıcı odaktayken oklar videoyu sarar; dosya değiştirmesin.
+      if (e.target instanceof HTMLMediaElement) return;
+      if (e.key === 'ArrowLeft') onPrev?.();
+      if (e.key === 'ArrowRight') onNext?.();
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [file, onClose]);
+  }, [file, onClose, onPrev, onNext]);
 
   if (!file) return null;
   const k = kind(file.mime_type);
@@ -58,6 +76,13 @@ export default function PanelFilePreview({ file, onClose }: { file: PanelFile | 
             {file.name} <span className="text-white/40">· {formatBytes(file.size_bytes)}</span>
           </p>
           <div className="flex shrink-0 items-center gap-3">
+            {(onPrev || onNext) && (
+              <span className="flex items-center gap-2 text-white/60">
+                <button onClick={onPrev} disabled={!onPrev} className="btn-noir-outline !px-3 !py-2 disabled:opacity-30" aria-label="Önceki">‹</button>
+                <span className="hidden text-xs sm:inline">{position}</span>
+                <button onClick={onNext} disabled={!onNext} className="btn-noir-outline !px-3 !py-2 disabled:opacity-30" aria-label="Sonraki">›</button>
+              </span>
+            )}
             <a href={file.download_url} className="btn-noir !px-5 !py-2">İndir</a>
             <button onClick={onClose} className="btn-noir-outline !px-4 !py-2" aria-label="Kapat">✕</button>
           </div>

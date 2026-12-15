@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { formatBytes } from '@/lib/panelUpload';
-import { UploadItem, useUploads } from '@/lib/upload-context';
+import { UploadItem, isActiveUpload, useUploads } from '@/lib/upload-context';
 
 const statusText = (u: UploadItem) => {
   const pct = u.size ? Math.floor((u.sent / u.size) * 100) : 0;
@@ -14,7 +14,7 @@ const statusText = (u: UploadItem) => {
     case 'paused':
       return `Duraklatıldı · %${pct}`;
     case 'done':
-      return 'Tamamlandı';
+      return u.error || 'Tamamlandı';
     default:
       return u.error || 'Hata';
   }
@@ -23,11 +23,11 @@ const statusText = (u: UploadItem) => {
 // Sol altta sabit yükleme kutusu: hangi sayfada olunursa olsun yüklemeler buradan izlenir,
 // duraklatılır, devam ettirilir veya iptal edilir.
 export default function UploadDock() {
-  const { uploads, pause, resume, cancel, clearFinished } = useUploads();
+  const { uploads, pause, resume, cancel, retry, clearFinished } = useUploads();
   const [collapsed, setCollapsed] = useState(false);
   if (uploads.length === 0) return null;
 
-  const active = uploads.filter((u) => u.status === 'queued' || u.status === 'uploading' || u.status === 'paused');
+  const active = uploads.filter(isActiveUpload);
   const total = active.reduce((a, u) => a + u.size, 0);
   const sent = active.reduce((a, u) => a + u.sent, 0);
 
@@ -36,7 +36,13 @@ export default function UploadDock() {
       <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3 text-sm">
         <button onClick={() => setCollapsed((v) => !v)} className="min-w-0 text-left">
           <p className="font-semibold text-paper">
-            {active.length ? `${active.length} dosya yükleniyor` : 'Yüklemeler tamamlandı'}
+            {active.length
+              ? active.length === 1 && active[0].folder
+                ? 'Klasör yükleniyor'
+                : `${active.length} yükleme sürüyor`
+              : uploads.some((u) => u.status === 'error')
+                ? 'Yüklenemeyen dosyalar var'
+                : 'Yüklemeler tamamlandı'}
           </p>
           {active.length > 0 && (
             <p className="text-xs text-white/50">
@@ -57,14 +63,15 @@ export default function UploadDock() {
         <div className="max-h-72 space-y-3 overflow-y-auto px-4 py-3">
           {uploads.map((u) => {
             const pct = u.size ? (u.sent / u.size) * 100 : 0;
-            const live = u.status === 'uploading' || u.status === 'paused' || u.status === 'queued';
+            const live = isActiveUpload(u);
             return (
               <div key={u.key} className="text-xs">
                 <div className="flex items-center justify-between gap-3">
                   <span className="min-w-0">
-                    <span className="block truncate text-white/85">{u.name}</span>
+                    <span className="block truncate text-white/85">{u.folder ? `📁 ${u.name}` : u.name}</span>
                     <span className="block truncate text-white/35">
-                      {u.target.label} · {formatBytes(u.size)}
+                      {u.folder && `${u.folder.done}/${u.folder.total} dosya · `}
+                      {formatBytes(u.size)} · {u.target.label}
                     </span>
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
@@ -87,6 +94,11 @@ export default function UploadDock() {
                     {u.status === 'paused' && (
                       <button onClick={() => resume(u.key)} className="rounded-full border border-accent-500/60 px-2 py-0.5 text-accent-400 hover:text-white" title="Devam et">
                         ▶
+                      </button>
+                    )}
+                    {u.canRetry && (
+                      <button onClick={() => retry(u.key)} className="rounded-full border border-accent-500/60 px-2 py-0.5 text-accent-400 hover:text-white">
+                        Tekrar dene
                       </button>
                     )}
                     {live && (

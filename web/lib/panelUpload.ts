@@ -82,17 +82,22 @@ export function uploadToPanel(file: File, folderId: number | null, token: string
 }
 
 // Yönetici: müşteriye teslim dosyası yükler (müşterinin "Teslim edilenler" bölümüne).
-export function uploadDelivery(file: File, userId: number, token: string, opts: Common, groupName?: string | null) {
+// dirs doluysa dosya bir klasörün parçasıdır; haber verme işi klasör bitince tek seferde yapılır.
+export function uploadDelivery(file: File, userId: number, token: string, opts: Common, dirs: string[] = []) {
   return uploadResumable({
     file,
     token,
     ...opts,
     startPath: `/api/panel-admin/clients/${userId}/deliveries`,
-    startBody: { groupName: groupName || null },
+    startBody: { dirs },
+    completeBody: { silent: dirs.length > 0 },
     completePath: (id) => `/api/panel-admin/deliveries/${id}/complete`,
     cancelPath: (id) => `/api/panel-admin/deliveries/${id}`,
   });
 }
+
+// Kullanıcı "tekrar yükleme" dediği için atlanan dosya (hata sayılmaz).
+export class SkippedUpload extends Error {}
 
 async function uploadResumable({
   file,
@@ -102,6 +107,7 @@ async function uploadResumable({
   onDuplicate,
   startPath,
   startBody,
+  completeBody,
   completePath,
   cancelPath,
 }: Common & {
@@ -109,6 +115,7 @@ async function uploadResumable({
   token: string;
   startPath: string;
   startBody: Record<string, unknown>;
+  completeBody?: Record<string, unknown>;
   completePath: (id: number) => string;
   cancelPath: (id: number) => string;
 }) {
@@ -125,7 +132,7 @@ async function uploadResumable({
     if ((err as ApiError).status === 409 && onDuplicate && (await onDuplicate((err as Error).message))) {
       session = await start(true);
     } else if ((err as ApiError).status === 409) {
-      throw new Error('Daha önce yüklendiği için atlandı.');
+      throw new SkippedUpload('Daha önce yüklendiği için atlandı.');
     } else {
       throw err;
     }
@@ -190,7 +197,7 @@ async function uploadResumable({
     }
 
     onProgress(total);
-    await apiFetch(completePath(uploadId), { method: 'POST', token, body: { driveFileId: driveFile.id } });
+    await apiFetch(completePath(uploadId), { method: 'POST', token, body: { driveFileId: driveFile.id, ...completeBody } });
   } catch (err) {
     apiFetch(cancelPath(uploadId), { method: 'DELETE', token }).catch(() => {});
     throw err;

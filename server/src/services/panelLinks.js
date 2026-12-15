@@ -4,10 +4,14 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 
 const PURPOSE = 'panel-file';
-const TTL = '6h';
+const TTL = '7h';
+
+// Token saat başına sabitlenir: listeler kendiliğinden yenilendikçe adresler değişip küçük
+// resimler baştan indirilmesin. Bağlantı en az 6 saat geçerli kalır.
+const issuedAt = () => Math.floor(Date.now() / 3600000) * 3600;
 
 function sign(fileId) {
-  return jwt.sign({ purpose: PURPOSE, fid: Number(fileId) }, config.jwtSecret, { expiresIn: TTL });
+  return jwt.sign({ purpose: PURPOSE, fid: Number(fileId), iat: issuedAt() }, config.jwtSecret, { expiresIn: TTL });
 }
 
 function verify(token, fileId) {
@@ -32,4 +36,28 @@ function withLinks(file) {
   };
 }
 
-module.exports = { sign, verify, withLinks };
+// Bir klasörün tamamını ZIP indirme bağlantısı.
+// scope: { uid, kind: 'delivery', group } | { uid, kind: 'folder', folderId }
+const ZIP_PURPOSE = 'panel-zip';
+
+function zipUrl(scope) {
+  const t = jwt.sign({ purpose: ZIP_PURPOSE, ...scope, iat: issuedAt() }, config.jwtSecret, { expiresIn: TTL });
+  return `${config.appUrl}/api/panel-files/zip?t=${t}`;
+}
+
+function verifyZip(token) {
+  try {
+    const p = jwt.verify(String(token || ''), config.jwtSecret);
+    return p.purpose === ZIP_PURPOSE ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+// Teslim klasörlerinin indirme bağlantıları: { "Düğün": "https://.../zip?t=..." }
+function groupLinks(uid, rows) {
+  const names = [...new Set(rows.map((r) => r.group_name).filter(Boolean))];
+  return Object.fromEntries(names.map((group) => [group, zipUrl({ uid, kind: 'delivery', group })]));
+}
+
+module.exports = { sign, verify, withLinks, zipUrl, verifyZip, groupLinks };

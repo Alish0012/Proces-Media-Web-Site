@@ -6,8 +6,9 @@ import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { CAMERA_MESSAGE, formatBytes, isCameraCapture } from '@/lib/panelUpload';
-import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
-import { PickedFile, fromDrop, fromInput } from '@/lib/folderFiles';
+import { UPLOAD_DONE_EVENT, isActiveUpload, useUploads } from '@/lib/upload-context';
+import { PickedFile, fromDrop, fromInput, splitPicked } from '@/lib/folderFiles';
+import { FolderCard, FolderModal } from '@/components/FolderView';
 import PanelAdmin from '@/components/PanelAdmin';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
 
@@ -20,7 +21,8 @@ type Me = {
 };
 type Folder = { id: number; name: string };
 type FileItem = PanelFile;
-type Items = { path: Folder[]; folders: Folder[]; files: FileItem[] };
+type FolderRow = Folder & { file_count: number; size_bytes: number; zip_url: string };
+type Items = { path: Folder[]; folders: FolderRow[]; files: FileItem[] };
 
 const errMsg = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : 'İşlem başarısız.');
 
@@ -149,7 +151,8 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
   const [folderId, setFolderId] = useState<number | null>(null);
   const [items, setItems] = useState<Items | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { uploads, enqueue } = useUploads();
+  const { uploads, enqueue, enqueueFolder } = useUploads();
+  const [preparing, setPreparing] = useState(false);
   const [view, setView] = useState<'folders' | 'all'>('folders');
   const [allFiles, setAllFiles] = useState<(FileItem & { folder_name: string | null; folder_id: number | null })[] | null>(null);
   const [preview, setPreview] = useState<FileItem | null>(null);
@@ -223,48 +226,56 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
     if (confirm(`"${f.name}" silinsin mi?`)) act(() => apiFetch(`/api/panel/files/${f.id}`, { method: 'DELETE', token }));
   };
 
-  // Dosya ve klasörler: klasör yapısı mevcut klasörün altında aynen kurulur
-  // (aynı adlı klasör varsa yenisi açılmaz, içine eklenir).
+  // Klasör tek parça yüklenir (listede tek satır); içindeki yapı mevcut klasörün altında
+  // aynen kurulur. Aynı adlı klasör varsa yenisi açılmaz, içine eklenir.
   async function startUploads(picked: PickedFile[]) {
     if (!token || !picked.length) return;
     setError(null);
-    if (picked.some((p) => isCameraCapture(p.file))) setError(CAMERA_MESSAGE);
-    const active = uploads.filter((u) => u.status === 'queued' || u.status === 'uploading' || u.status === 'paused');
-    const ok = picked.filter(
-      (p) => !isCameraCapture(p.file) && !active.some((u) => u.name === p.file.name && u.size === p.file.size)
-    );
-    if (ok.length < picked.length && !picked.some((p) => isCameraCapture(p.file)))
-      setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
-    if (!ok.length) return;
+    const allowed = picked.filter((p) => !isCameraCapture(p.file));
+    if (allowed.length < picked.length) setError(CAMERA_MESSAGE);
+    const { loose, folders } = splitPicked(allowed);
+    const active = uploads.filter(isActiveUpload);
+    const where = items?.path.length ? items.path.map((p) => p.name).join(' / ') : 'Ana klasör';
 
-    const base = items?.path.map((p) => p.name) || [];
-    const folderIds = new Map<string, number | null>([['', folderId]]);
-    const groups = new Map<string, File[]>();
-    try {
-      for (const p of ok) {
-        let parentKey = '';
-        for (const dir of p.dirs) {
-          const key = parentKey ? `${parentKey}/${dir}` : dir;
-          if (!folderIds.has(key)) {
-            const d = await apiFetch<{ folder: Folder }>('/api/panel/folders', {
-              method: 'POST',
-              token,
-              body: { name: dir, parentId: folderIds.get(parentKey), reuse: true },
-            });
-            folderIds.set(key, d.folder.id);
-          }
-          parentKey = key;
-        }
-        groups.set(parentKey, [...(groups.get(parentKey) || []), p.file]);
+    const fresh = loose.filter((f) => !active.some((u) => !u.folder && u.name === f.name && u.size === f.size));
+    if (fresh.length < loose.length) setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
+    if (fresh.length) enqueue(fresh, { kind: 'panel', folderId, label: where });
+
+    for (const [name, list] of folders) {
+      if (active.some((u) => u.folder && u.name === name && u.folder.total === list.length)) {
+        setError(`"${name}" klasörü zaten yükleniyor.`);
+        continue;
       }
-    } catch (err) {
-      setError(errMsg(err));
-      return;
-    }
-    if (folderIds.size > 1) load();
-    for (const [key, files] of groups) {
-      const label = [...(base.length ? base : ['Ana klasör']), ...(key ? key.split('/') : [])].join(' / ');
-      enqueue(files, { kind: 'panel', folderId: folderIds.get(key) ?? null, label });
+      const ids = new Map<string, number | null>([['', folderId]]);
+      setPreparing(true);
+      try {
+        for (const p of list) {
+          let key = '';
+          for (const dir of p.dirs) {
+            const next = key ? `${key}/${dir}` : dir;
+            if (!ids.has(next)) {
+              const d = await apiFetch<{ folder: Folder }>('/api/panel/folders', {
+                method: 'POST',
+                token,
+                body: { name: dir, parentId: ids.get(key), reuse: true },
+              });
+              ids.set(next, d.folder.id);
+            }
+            key = next;
+          }
+        }
+      } catch (err) {
+        setError(errMsg(err));
+        return;
+      } finally {
+        setPreparing(false);
+      }
+      enqueueFolder(
+        name,
+        list.map((p) => ({ file: p.file, target: { kind: 'panel', folderId: ids.get(p.dirs.join('/')) ?? null, label: where } })),
+        { kind: 'panel', folderId, label: where }
+      );
+      load();
     }
   }
 
@@ -371,6 +382,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
 
       {!canUpload && <p className="text-sm text-yellow-300/80">Yükleme izniniz şu an kapalı. Dosyalarınızı görebilir ve silebilirsiniz.</p>}
       {error && <p className="text-sm text-red-400">{error}</p>}
+      {preparing && <p className="text-sm text-white/60">Klasör hazırlanıyor...</p>}
 
       {uploads.some((u) => u.target.kind === 'panel' && u.status !== 'done' && u.status !== 'canceled' && u.status !== 'error') && (
         <p className="text-sm text-white/50">Yükleme sürüyor; sol alttaki kutudan izleyebilir, duraklatabilir veya iptal edebilirsiniz. Başka sayfaya geçseniz de devam eder.</p>
@@ -436,12 +448,20 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
           >
             <span className="flex min-w-0 items-center gap-3">
               <span className="text-xl">📁</span>
-              <span className="truncate text-paper">{f.name}</span>
+              <span className="min-w-0">
+                <span className="block truncate text-paper">{f.name}</span>
+                <span className="block text-xs text-white/40">
+                  {f.file_count ? `${f.file_count} dosya · ${formatBytes(f.size_bytes)}` : 'Boş klasör'}
+                </span>
+              </span>
             </span>
             <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
+              {f.file_count > 0 && (
+                <a href={f.zip_url} className="text-white/60 hover:text-white" title="Klasörün tamamını tek ZIP olarak indir">İndir</a>
+              )}
               <button onClick={() => renameFolder(f)} className="text-white/50 opacity-60 hover:text-white group-hover:opacity-100">Yeniden adlandır</button>
               <button onClick={() => deleteFolder(f)} className="text-white/40 opacity-60 hover:text-red-400 group-hover:opacity-100">Sil</button>
-              <button onClick={() => setFolderId(f.id)} className="text-lg text-white/40 group-hover:text-white" aria-label="Klasörü aç">›</button>
+              <button onClick={() => setFolderId(f.id)} className="text-white/60 hover:text-white">Aç ›</button>
             </span>
           </div>
         ))}
@@ -478,13 +498,26 @@ type Delivery = PanelFile & {
   review_note: string | null;
   reviewed_at: string | null;
   group_name: string | null;
+  sub_path: string | null;
 };
 
-// Teslimleri klasörüne göre grupla (klasörsüz olanlar en üstte).
-function groupDeliveries(list: Delivery[]) {
-  const map = new Map<string, Delivery[]>();
-  for (const d of list) map.set(d.group_name || '', [...(map.get(d.group_name || '') || []), d]);
-  return [...map.entries()].sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : 0));
+// Teslimler: tek dosyalar ve klasörler (klasör tek parça gösterilir ve onaylanır).
+function splitDeliveries(list: Delivery[]) {
+  const singles = list.filter((d) => !d.group_name);
+  const groups = new Map<string, Delivery[]>();
+  for (const d of list) if (d.group_name) groups.set(d.group_name, [...(groups.get(d.group_name) || []), d]);
+  return { singles, groups: [...groups.entries()] };
+}
+
+// Klasörün durumu: bir dosyada bile düzeltme varsa düzeltme, hepsi onaylıysa onaylı.
+function groupStatus(list: Delivery[]) {
+  const revisions = list.filter((d) => d.review_status === 'revision');
+  const status: Delivery['review_status'] = revisions.length
+    ? 'revision'
+    : list.every((d) => d.review_status === 'approved')
+      ? 'approved'
+      : 'pending';
+  return { status, note: [...new Set(revisions.map((d) => d.review_note).filter(Boolean))].join('\n') || null };
 }
 
 // Onaylı müşteri: kendi yükledikleri ve Proces Media'nın teslim ettikleri iki ayrı sekmede.
@@ -498,12 +531,19 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
   const [deliveries, setDeliveries] = useState<Delivery[] | null>(null);
   const [preview, setPreview] = useState<PanelFile | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
+  const [zips, setZips] = useState<Record<string, string>>({});
+  const [openGroup, setOpenGroup] = useState<string | null>(null);
+  const closeGroup = useCallback(() => setOpenGroup(null), []);
 
   const loadDeliveries = useCallback(() => {
     if (!token) return;
-    apiFetch<{ files: Delivery[] }>('/api/panel/deliveries', { token })
-      .then((d) => setDeliveries(d.files))
-      .catch(() => setDeliveries([]));
+    apiFetch<{ files: Delivery[]; groups: Record<string, string> }>('/api/panel/deliveries', { token })
+      .then((d) => {
+        setDeliveries(d.files);
+        setZips(d.groups || {});
+      })
+      // Otomatik yenileme anlık koparsa ekrandaki liste silinmesin.
+      .catch(() => setDeliveries((old) => old || []));
   }, [token]);
   useEffect(loadDeliveries, [loadDeliveries]);
   // Yeni teslim dosyası gelince sayfa yenilenmeden görünsün: sekme açıkken 20 sn'de bir,
@@ -518,7 +558,12 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
     };
   }, [loadDeliveries]);
 
-  const waiting = deliveries?.filter((d) => d.review_status === 'pending').length || 0;
+  const { singles, groups } = splitDeliveries(deliveries || []);
+  const unitCount = singles.length + groups.length;
+  const waiting =
+    singles.filter((d) => d.review_status === 'pending').length +
+    groups.filter(([, list]) => groupStatus(list).status === 'pending').length;
+  const openFiles = groups.find(([name]) => name === openGroup)?.[1];
   const tabBtn = (active: boolean) =>
     `rounded-full border px-5 py-2 text-sm transition ${
       active ? 'border-accent-500 bg-accent-500/15 text-white' : 'border-white/15 text-white/60 hover:border-white/30'
@@ -529,7 +574,7 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
       <div className="flex flex-wrap gap-2">
         <button onClick={() => setTab('uploads')} className={tabBtn(tab === 'uploads')}>Yüklediklerim</button>
         <button onClick={() => setTab('deliveries')} className={tabBtn(tab === 'deliveries')}>
-          Teslim edilenler{deliveries?.length ? ` (${deliveries.length})` : ''}
+          Teslim edilenler{unitCount ? ` (${unitCount})` : ''}
           {waiting > 0 && <span className="ml-2 rounded-full bg-accent-500 px-2 py-0.5 text-[10px] text-white">{waiting} onay bekliyor</span>}
         </button>
       </div>
@@ -541,23 +586,36 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
           {deliveries?.length === 0 && (
             <p className="p-10 text-center text-white/40">Projeniz tamamlandığında teslim dosyalarınız burada görünecek.</p>
           )}
-          {!!deliveries?.length && (
-            <div className="space-y-8">
-              {groupDeliveries(deliveries).map(([group, list]) => (
-                <div key={group || '_'}>
-                  {group && (
-                    <p className="mb-3 flex items-center gap-2 font-semibold text-paper">
-                      <span>📁</span> {group} <span className="text-sm font-normal text-white/40">({list.length})</span>
-                    </p>
-                  )}
-                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {list.map((f) => (
-                      <DeliveryCard key={f.id} f={f} onPreview={() => setPreview(f)} onReviewed={loadDeliveries} />
-                    ))}
-                  </div>
-                </div>
+          {unitCount > 0 && (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {groups.map(([name, list]) => {
+                const { status, note } = groupStatus(list);
+                return (
+                  <FolderCard key={`g${name}`} name={name} files={list.map(toFolderFile)} zipUrl={zips[name]} onOpen={() => setOpenGroup(name)}>
+                    <ReviewActions
+                      title={`${name} klasörü`}
+                      status={status}
+                      note={note}
+                      path="/api/panel/deliveries/review-group"
+                      body={{ group: name }}
+                      onReviewed={loadDeliveries}
+                    />
+                  </FolderCard>
+                );
+              })}
+              {singles.map((f) => (
+                <DeliveryCard key={f.id} f={f} onPreview={() => setPreview(f)} onReviewed={loadDeliveries} />
               ))}
             </div>
+          )}
+          {openGroup && openFiles && (
+            <FolderModal
+              name={openGroup}
+              files={openFiles.map(toFolderFile)}
+              zipUrl={zips[openGroup]}
+              onClose={closeGroup}
+              renderFile={(f, open) => <DeliveryCard f={f as unknown as Delivery} onPreview={open} onReviewed={loadDeliveries} />}
+            />
           )}
         </div>
       )}
@@ -566,31 +624,11 @@ function ClientTabs({ me, onChange }: { me: Me; onChange: () => void }) {
   );
 }
 
+const toFolderFile = (d: Delivery) => ({ ...d, path: d.sub_path || '' });
+
 function DeliveryCard({ f, onPreview, onReviewed }: { f: Delivery; onPreview: () => void; onReviewed: () => void }) {
-  const { token } = useAuth();
-  const [mode, setMode] = useState<'idle' | 'revision'>('idle');
-  const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  async function review(action: 'approve' | 'revision') {
-    if (action === 'approve' && !confirm(`"${f.name}" teslimini onaylıyor musunuz?`)) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      await apiFetch(`/api/panel/deliveries/${f.id}/review`, { method: 'POST', token, body: { action, note } });
-      setMode('idle');
-      setNote('');
-      onReviewed();
-    } catch (e) {
-      setErr(errMsg(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
-    <div className="flex flex-col overflow-hidden rounded-xl bg-white/[0.04]">
+    <div className="flex h-full flex-col overflow-hidden rounded-xl bg-white/[0.04]">
       <button onClick={onPreview} className="block w-full" title="İzle">
         <FileThumb file={f} className="aspect-video w-full !rounded-none" />
       </button>
@@ -604,44 +642,95 @@ function DeliveryCard({ f, onPreview, onReviewed }: { f: Delivery; onPreview: ()
         <a href={f.download_url} className="btn-noir-outline shrink-0 !px-4 !py-2 text-xs">İndir</a>
       </div>
       <div className="mt-auto space-y-2 p-4 pt-3 text-sm">
-        {f.review_status === 'approved' && <p className="rounded-lg bg-green-500/10 px-3 py-2 text-green-400">✓ Onayladınız</p>}
-        {f.review_status === 'revision' && (
-          <div className="rounded-lg bg-yellow-400/10 px-3 py-2 text-yellow-300">
-            <p className="font-semibold">Düzeltme istediniz</p>
-            {f.review_note && <p className="mt-0.5 whitespace-pre-line text-xs text-yellow-100/80">{f.review_note}</p>}
-          </div>
-        )}
-        {f.review_status !== 'approved' && mode === 'idle' && (
-          <div className="flex gap-2">
-            <button disabled={busy} onClick={() => review('approve')} className="btn-noir flex-1 !py-2 text-xs disabled:opacity-50">
-              Onayla
-            </button>
-            <button disabled={busy} onClick={() => setMode('revision')} className="btn-noir-outline flex-1 !py-2 text-xs">
-              {f.review_status === 'revision' ? 'Yeni düzeltme iste' : 'Düzeltme iste'}
-            </button>
-          </div>
-        )}
-        {mode === 'revision' && (
-          <div className="space-y-2">
-            <textarea
-              autoFocus
-              rows={3}
-              maxLength={2000}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Neyin değişmesini istiyorsunuz? (örn. 0:45'teki yazı hatalı, müzik daha kısık olsun)"
-              className="input-field resize-none text-sm"
-            />
-            <div className="flex gap-2">
-              <button disabled={busy || !note.trim()} onClick={() => review('revision')} className="btn-noir flex-1 !py-2 text-xs disabled:opacity-50">
-                Düzeltme talebini gönder
-              </button>
-              <button onClick={() => setMode('idle')} className="btn-noir-outline !px-4 !py-2 text-xs">Vazgeç</button>
-            </div>
-          </div>
-        )}
-        {err && <p className="text-xs text-red-400">{err}</p>}
+        <ReviewActions
+          title={f.name}
+          status={f.review_status}
+          note={f.review_note}
+          path={`/api/panel/deliveries/${f.id}/review`}
+          onReviewed={onReviewed}
+        />
       </div>
     </div>
+  );
+}
+
+// Onayla / Düzeltme iste: tek dosya ya da klasörün tamamı için aynı davranış.
+function ReviewActions({
+  title,
+  status,
+  note: currentNote,
+  path,
+  body,
+  onReviewed,
+}: {
+  title: string;
+  status: Delivery['review_status'];
+  note: string | null;
+  path: string;
+  body?: Record<string, unknown>;
+  onReviewed: () => void;
+}) {
+  const { token } = useAuth();
+  const [mode, setMode] = useState<'idle' | 'revision'>('idle');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function review(action: 'approve' | 'revision') {
+    if (action === 'approve' && !confirm(`"${title}" teslimini onaylıyor musunuz?`)) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiFetch(path, { method: 'POST', token, body: { ...body, action, note } });
+      setMode('idle');
+      setNote('');
+      onReviewed();
+    } catch (e) {
+      setErr(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      {status === 'approved' && <p className="rounded-lg bg-green-500/10 px-3 py-2 text-green-400">✓ Onayladınız</p>}
+      {status === 'revision' && (
+        <div className="rounded-lg bg-yellow-400/10 px-3 py-2 text-yellow-300">
+          <p className="font-semibold">Düzeltme istediniz</p>
+          {currentNote && <p className="mt-0.5 whitespace-pre-line text-xs text-yellow-100/80">{currentNote}</p>}
+        </div>
+      )}
+      {status !== 'approved' && mode === 'idle' && (
+        <div className="flex gap-2">
+          <button disabled={busy} onClick={() => review('approve')} className="btn-noir flex-1 !px-3 !py-2 text-xs disabled:opacity-50">
+            Onayla
+          </button>
+          <button disabled={busy} onClick={() => setMode('revision')} className="btn-noir-outline flex-1 !px-3 !py-2 text-xs">
+            {status === 'revision' ? 'Yeni düzeltme iste' : 'Düzeltme iste'}
+          </button>
+        </div>
+      )}
+      {mode === 'revision' && (
+        <div className="space-y-2">
+          <textarea
+            autoFocus
+            rows={3}
+            maxLength={2000}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="Neyin değişmesini istiyorsunuz? (örn. 0:45'teki yazı hatalı, müzik daha kısık olsun)"
+            className="input-field resize-none text-sm"
+          />
+          <div className="flex gap-2">
+            <button disabled={busy || !note.trim()} onClick={() => review('revision')} className="btn-noir flex-1 !py-2 text-xs disabled:opacity-50">
+              Düzeltme talebini gönder
+            </button>
+            <button onClick={() => setMode('idle')} className="btn-noir-outline !px-4 !py-2 text-xs">Vazgeç</button>
+          </div>
+        </div>
+      )}
+      {err && <p className="text-xs text-red-400">{err}</p>}
+    </>
   );
 }

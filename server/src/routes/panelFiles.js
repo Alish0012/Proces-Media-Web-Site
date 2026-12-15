@@ -1,10 +1,12 @@
 // Müşteri Paneli dosyalarının önizleme/indirme akışı. Dosya Drive'dan bu sunucu üzerinden
 // akıtılır (Drive bağlantısı ve token tarayıcıya gitmez). Yetki: imzalı kısa ömürlü token.
 const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 const express = require('express');
 const db = require('../db');
 const drive = require('../services/drive');
 const links = require('../services/panelLinks');
+const { createZip } = require('../services/zipStream');
 
 const router = express.Router();
 
@@ -37,6 +39,97 @@ function pipe(upstream, req, res, controller) {
   body.on('error', () => res.destroy());
   body.pipe(res);
 }
+
+// Zip'e girecek dosyalar: [{ driveId, path, size }]
+async function zipEntries(scope) {
+  if (scope.kind === 'delivery') {
+    const { rows } = await db.query(
+      `SELECT name, sub_path, drive_file_id, size_bytes, created_at FROM panel_files
+       WHERE user_id = $1 AND kind = 'delivery' AND group_name = $2 AND status = 'ready' AND deleted_at IS NULL
+       ORDER BY sub_path NULLS FIRST, name`,
+      [scope.uid, scope.group]
+    );
+    return {
+      name: scope.group,
+      files: rows.map((f) => ({
+        driveId: f.drive_file_id,
+        path: [scope.group, f.sub_path, f.name].filter(Boolean).join('/'),
+        size: Number(f.size_bytes),
+        date: f.created_at,
+      })),
+    };
+  }
+  const { rows } = await db.query(
+    `WITH RECURSIVE t AS (
+       SELECT id, name, name::text AS path FROM panel_folders WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+       UNION ALL
+       SELECT c.id, c.name, t.path || '/' || c.name FROM panel_folders c JOIN t ON c.parent_id = t.id
+       WHERE c.deleted_at IS NULL
+     )
+     SELECT t.path, f.name, f.drive_file_id, f.size_bytes, f.created_at FROM t
+     LEFT JOIN panel_files f ON f.folder_id = t.id AND f.status = 'ready' AND f.deleted_at IS NULL AND f.kind = 'upload'
+     ORDER BY t.path, f.name`,
+    [scope.folderId, scope.uid]
+  );
+  return {
+    name: rows[0] ? rows[0].path.split('/')[0] : '',
+    files: rows
+      .filter((r) => r.drive_file_id)
+      .map((r) => ({ driveId: r.drive_file_id, path: `${r.path}/${r.name}`, size: Number(r.size_bytes), date: r.created_at })),
+  };
+}
+
+// Aynı yoldaki aynı adlı dosyalar birbirini ezmesin: "video.mp4", "video (2).mp4"
+function uniquePath(path, used) {
+  let out = path;
+  for (let n = 2; used.has(out.toLowerCase()); n++) {
+    const dot = path.lastIndexOf('.');
+    out = dot > path.lastIndexOf('/') + 1 ? `${path.slice(0, dot)} (${n})${path.slice(dot)}` : `${path} (${n})`;
+  }
+  used.add(out.toLowerCase());
+  return out;
+}
+
+// Klasörü tek ZIP olarak indir. Dosyalar sıkıştırılmadan paketlenir (kalite kaybı olmaz),
+// sunucuda diske yazılmaz; Drive'dan sırayla akıtılır.
+router.get('/zip', async (req, res, next) => {
+  const controller = new AbortController();
+  try {
+    const scope = links.verifyZip(req.query.t);
+    if (!scope) return res.status(403).json({ error: 'Bağlantının süresi dolmuş. Sayfayı yenileyin.' });
+    const { name, files } = await zipEntries(scope);
+    if (!files.length) return res.status(404).json({ error: 'Klasörde dosya yok.' });
+
+    const used = new Set();
+    const zip = createZip(
+      files.map((f) => ({
+        path: uniquePath(f.path, used),
+        size: f.size,
+        date: f.date,
+        // Sıradaki dosya, önceki tamamen gönderilmeden Drive'dan istenmez.
+        open: async () => (await drive.download(f.driveId, { signal: controller.signal })).body,
+      }))
+    );
+    const encoded = encodeURIComponent(`${name}.zip`);
+    res.set({
+      'Content-Type': 'application/zip',
+      'Content-Length': String(zip.length),
+      'Content-Disposition': `attachment; filename="${encoded}"; filename*=UTF-8''${encoded}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.on('close', () => !res.writableFinished && controller.abort());
+    // Arada hata olursa bağlantı koparılır; boyut tutmadığı için tarayıcı indirmeyi "başarısız"
+    // gösterir, yarım ZIP sağlammış gibi bitmez.
+    await pipeline(Readable.from(zip.chunks()), res);
+  } catch (err) {
+    if (controller.signal.aborted && res.headersSent) return;
+    if (!res.headersSent) return next(err);
+    console.error('ZIP indirme hatası:', err.message);
+    controller.abort();
+    res.destroy();
+  }
+});
 
 router.get('/:id', async (req, res, next) => {
   const controller = new AbortController();

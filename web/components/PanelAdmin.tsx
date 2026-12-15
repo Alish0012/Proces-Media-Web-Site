@@ -4,9 +4,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
 import { formatBytes } from '@/lib/panelUpload';
-import { UPLOAD_DONE_EVENT, useUploads } from '@/lib/upload-context';
-import { PickedFile, fromDrop, fromInput } from '@/lib/folderFiles';
-import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
+import { UPLOAD_DONE_EVENT, isActiveUpload, useUploads } from '@/lib/upload-context';
+import { PickedFile, fromDrop, fromInput, splitPicked } from '@/lib/folderFiles';
+import { FileTile, FolderCard, FolderFile, FolderModal } from '@/components/FolderView';
+import PanelFilePreview, { PanelFile } from '@/components/PanelFilePreview';
 import UserProfileModal from '@/components/UserProfileModal';
 import { PANEL_REQUESTS_EVENT } from '@/components/AdminNotifier';
 
@@ -273,21 +274,26 @@ export default function PanelAdmin({ driveResult, compact = false }: { driveResu
   );
 }
 
-type TreeFolder = { id: number; parent_id: number | null; name: string };
+type TreeFolder = { id: number; parent_id: number | null; name: string; zip_url: string; drive_url: string };
+type ClientData = { folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[]; groups: Record<string, string> };
 type TreeFile = PanelFile & {
   folder_id: number | null;
   review_status?: 'pending' | 'approved' | 'revision' | null;
   review_note?: string | null;
   reviewed_at?: string | null;
   group_name?: string | null;
+  sub_path?: string | null;
 };
 
 // Bir müşterinin dosyaları iki bölüm halinde: müşterinin yükledikleri ve bizim teslim ettiklerimiz.
 function ClientFiles({ userId, userName, focus, onChange }: { userId: number; userName: string; focus: 'files' | 'delivery'; onChange: () => void }) {
   const { token } = useAuth();
-  const [data, setData] = useState<{ folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[] } | null>(null);
+  const [data, setData] = useState<ClientData | null>(null);
   const [preview, setPreview] = useState<TreeFile | null>(null);
-  const { uploads, enqueue } = useUploads();
+  const { uploads, enqueue, enqueueFolder } = useUploads();
+  // Açık klasör: müşterinin klasörü (id) ya da teslim klasörü (ad)
+  const [open, setOpen] = useState<{ folder: number } | { group: string } | null>(null);
+  const closeFolder = useCallback(() => setOpen(null), []);
   const [err, setErr] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const deliveryRef = useRef<HTMLDivElement>(null);
@@ -296,9 +302,10 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
   const closePreview = useCallback(() => setPreview(null), []);
 
   const load = useCallback(() => {
-    apiFetch<{ folders: TreeFolder[]; files: TreeFile[]; deliveries: TreeFile[] }>(`/api/panel-admin/clients/${userId}/items`, { token })
+    apiFetch<ClientData>(`/api/panel-admin/clients/${userId}/items`, { token })
       .then(setData)
-      .catch(() => setData({ folders: [], files: [], deliveries: [] }));
+      // Otomatik yenileme anlık koparsa ekrandaki liste silinmesin.
+      .catch(() => setData((old) => old || { folders: [], files: [], deliveries: [], groups: {} }));
   }, [userId, token]);
   useEffect(load, [load]);
   useEffect(() => {
@@ -319,33 +326,44 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
     return () => window.removeEventListener(PANEL_REQUESTS_EVENT, load);
   }, [load]);
 
+  const ready = data !== null;
   useEffect(() => {
-    if (focus === 'delivery' && data) deliveryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [focus, data]);
+    if (focus === 'delivery' && ready) deliveryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [focus, ready]);
 
-  // Dosyalar tek tek, klasörler "Teslim Edilenler/<klasör>" altında gruplanarak gönderilir.
+  // Klasör tek parça yüklenir: listede tek satır, müşteride tek kart, tek e-posta.
   function send(picked: PickedFile[]) {
     if (!picked.length) return;
     setErr(null);
-    const groups = new Map<string, File[]>();
-    for (const p of picked) {
-      const key = p.dirs.join(' - ');
-      groups.set(key, [...(groups.get(key) || []), p.file]);
-    }
-    for (const [group, files] of groups) {
-      enqueue(files, {
-        kind: 'delivery',
-        userId,
-        groupName: group || null,
-        label: `Teslim → ${userName}${group ? ` / ${group}` : ''}`,
-      });
+    const label = `Teslim → ${userName}`;
+    const { loose, folders } = splitPicked(picked);
+    if (loose.length) enqueue(loose, { kind: 'delivery', userId, label });
+    for (const [name, list] of folders) {
+      if (uploads.some((u) => isActiveUpload(u) && u.folder && u.name === name && u.target.kind === 'delivery' && u.target.userId === userId)) {
+        setErr(`"${name}" klasörü zaten yükleniyor.`);
+        continue;
+      }
+      enqueueFolder(
+        name,
+        list.map((p) => ({ file: p.file, target: { kind: 'delivery', userId, label, dirs: p.dirs } })),
+        { kind: 'delivery', userId, label }
+      );
     }
     if (input.current) input.current.value = '';
     if (folderInput.current) folderInput.current.value = '';
   }
-  const myUploads = uploads.filter(
-    (u) => u.target.kind === 'delivery' && u.target.userId === userId && (u.status === 'queued' || u.status === 'uploading' || u.status === 'paused')
-  );
+  const myUploads = uploads.filter((u) => isActiveUpload(u) && u.target.kind === 'delivery' && u.target.userId === userId);
+
+  async function removeGroup(name: string, count: number) {
+    if (!confirm(`"${name}" klasörü ve içindeki ${count} dosya kaldırılsın mı? Müşteri artık göremez.`)) return;
+    try {
+      await apiFetch(`/api/panel-admin/clients/${userId}/deliveries/group?name=${encodeURIComponent(name)}`, { method: 'DELETE', token });
+      load();
+      onChange();
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : 'Silinemedi.');
+    }
+  }
 
   async function removeDelivery(f: TreeFile) {
     if (!confirm(`"${f.name}" teslim dosyası kaldırılsın mı? Müşteri artık göremez.`)) return;
@@ -360,52 +378,42 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
 
   if (!data) return <p className="mt-4 text-white/40">Yükleniyor...</p>;
 
-  const tile = (f: TreeFile, extra?: React.ReactNode) => (
-    <div key={`f${f.id}`} className="group overflow-hidden rounded-xl bg-white/[0.04]">
-      <button onClick={() => setPreview(f)} className="block w-full" title="Önizle">
-        <FileThumb file={f} className="aspect-video w-full !rounded-none" />
-      </button>
-      <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-        <span className="min-w-0">
-          <span className="block truncate text-white/80">{f.name}</span>
-          <span className="text-white/30">
-            {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
-          </span>
-        </span>
-        <span className="flex shrink-0 gap-2">
-          <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
-          {extra}
-        </span>
-      </div>
-    </div>
-  );
+  // Bir klasörün (alt klasörleriyle) tüm dosyaları, klasör içindeki yollarıyla
+  const filesUnder = (id: number, path = ''): FolderFile[] => [
+    ...data.files.filter((f) => f.folder_id === id).map((f) => ({ ...f, path })),
+    ...data.folders.filter((c) => c.parent_id === id).flatMap((c) => filesUnder(c.id, path ? `${path}/${c.name}` : c.name)),
+  ];
+  const groupFiles = (name: string): (TreeFile & FolderFile)[] =>
+    data.deliveries.filter((f) => f.group_name === name).map((f) => ({ ...f, path: f.sub_path || '' }));
 
-  const render = (parent: number | null, depth: number): React.ReactNode => {
-    const files = data.files.filter((f) => f.folder_id === parent);
-    return (
-      <>
-        {files.length > 0 && (
-          <div style={{ paddingLeft: depth * 18 }} className="grid grid-cols-2 gap-3 py-2 sm:grid-cols-3 lg:grid-cols-4">
-            {files.map((f) => tile(f))}
-          </div>
-        )}
-        {data.folders
-          .filter((f) => f.parent_id === parent)
-          .map((f) => (
-            <div key={`d${f.id}`}>
-              <p style={{ paddingLeft: depth * 18 }} className="py-1 text-paper">📁 {f.name}</p>
-              {render(f.id, depth + 1)}
-            </div>
-          ))}
-      </>
-    );
-  };
+  const rootFolders = data.folders.filter((f) => f.parent_id === null);
+  const rootFiles = data.files.filter((f) => f.folder_id === null);
+  const groupNames = [...new Set(data.deliveries.map((f) => f.group_name).filter(Boolean))] as string[];
+  const singles = data.deliveries.filter((f) => !f.group_name);
+  const gridClass = 'mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4';
+  const removeButton = (f: TreeFile) => (
+    <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>
+  );
+  const openFolder = open && 'folder' in open ? data.folders.find((f) => f.id === open.folder) : undefined;
 
   return (
     <div className="mt-4 space-y-4">
       <div className="rounded-xl bg-white/[0.03] p-4">
         <p className="mb-2 font-semibold text-paper">Müşterinin yükledikleri ({data.files.length})</p>
-        {!data.folders.length && !data.files.length ? <p className="text-white/40">Henüz dosya yüklemedi.</p> : render(null, 0)}
+        {!rootFolders.length && !rootFiles.length ? (
+          <p className="text-white/40">Henüz dosya yüklemedi.</p>
+        ) : (
+          <div className={gridClass}>
+            {rootFolders.map((f) => (
+              <FolderCard key={`d${f.id}`} name={f.name} files={filesUnder(f.id)} zipUrl={f.zip_url} onOpen={() => setOpen({ folder: f.id })}>
+                <a href={f.drive_url} target="_blank" rel="noopener noreferrer" className="text-xs text-white/40 hover:text-white">Drive&apos;da aç ↗</a>
+              </FolderCard>
+            ))}
+            {rootFiles.map((f) => (
+              <FileTile key={f.id} file={f} onOpen={() => setPreview(f)} />
+            ))}
+          </div>
+        )}
       </div>
 
       <div
@@ -429,7 +437,7 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
         }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="font-semibold text-paper">Teslim edilenler ({data.deliveries.length})</p>
+          <p className="font-semibold text-paper">Teslim edilenler ({groupNames.length + singles.length})</p>
           <div className="flex gap-2">
             <button onClick={() => folderInput.current?.click()} className="btn-noir-outline !px-4 !py-2 text-sm">Klasör yükle</button>
             <button onClick={() => input.current?.click()} className="btn-noir !px-4 !py-2 text-sm">Teslim videosu yükle</button>
@@ -447,37 +455,64 @@ function ClientFiles({ userId, userName, focus, onChange }: { userId: number; us
         <p className="mt-1 text-xs text-white/40">Dosya veya klasörleri buraya sürükleyip bırakabilirsiniz. Buraya yüklediğiniz dosyaları müşteri panelinde &quot;Teslim edilenler&quot; bölümünde izleyip indirebilir ve e-posta ile haberdar edilir. Müşterinin kotasından düşmez.</p>
         {myUploads.length > 0 && (
           <p className="mt-3 text-xs text-white/60">
-            {myUploads.length} dosya yükleniyor · sol alttaki kutudan duraklatıp devam ettirebilirsiniz.
+            {myUploads.length} yükleme sürüyor · sol alttaki kutudan duraklatıp devam ettirebilirsiniz.
           </p>
         )}
         {err && <p className="mt-2 text-sm text-red-400">{err}</p>}
         {data.deliveries.length === 0 ? (
           <p className="mt-3 text-white/40">Henüz teslim edilen dosya yok.</p>
         ) : (
-          <div className="mt-3 space-y-5">
-            {[...new Set(data.deliveries.map((f) => f.group_name || ''))]
-              .sort((a, b) => (a === '' ? -1 : b === '' ? 1 : 0))
-              .map((group) => (
-                <div key={group || '_'}>
-                  {group && <p className="mb-2 text-sm font-semibold text-paper">📁 {group}</p>}
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-                    {data.deliveries
-                      .filter((f) => (f.group_name || '') === group)
-                      .map((f) => (
-                        <div key={`dl${f.id}`} className="space-y-1.5">
-                          {tile(f, <button onClick={() => removeDelivery(f)} className="text-white/40 hover:text-red-400">Kaldır</button>)}
-                          <ReviewBadge f={f} />
-                        </div>
-                      ))}
-                  </div>
-                </div>
-              ))}
+          <div className={gridClass}>
+            {groupNames.map((name) => {
+              const list = groupFiles(name);
+              return (
+                <FolderCard key={`g${name}`} name={name} files={list} zipUrl={data.groups[name]} onOpen={() => setOpen({ group: name })}>
+                  <GroupReview files={list} />
+                  <button onClick={() => removeGroup(name, list.length)} className="text-xs text-white/40 hover:text-red-400">Klasörü kaldır</button>
+                </FolderCard>
+              );
+            })}
+            {singles.map((f) => (
+              <div key={f.id} className="space-y-1.5">
+                <FileTile file={f} onOpen={() => setPreview(f)} extra={removeButton(f)} />
+                <ReviewBadge f={f} />
+              </div>
+            ))}
           </div>
         )}
       </div>
       <PanelFilePreview file={preview} onClose={closePreview} />
+      {openFolder && (
+        <FolderModal name={openFolder.name} files={filesUnder(openFolder.id)} zipUrl={openFolder.zip_url} onClose={closeFolder} />
+      )}
+      {open && 'group' in open && groupNames.includes(open.group) && (
+        <FolderModal
+          name={open.group}
+          files={groupFiles(open.group)}
+          zipUrl={data.groups[open.group]}
+          onClose={closeFolder}
+          renderFile={(f, show) => (
+            <div className="space-y-1.5">
+              <FileTile file={f} onOpen={show} extra={removeButton(f as unknown as TreeFile)} />
+              <ReviewBadge f={f as unknown as TreeFile} />
+            </div>
+          )}
+        />
+      )}
     </div>
   );
+}
+
+// Teslim klasörünün müşteri yanıtı özeti
+function GroupReview({ files }: { files: TreeFile[] }) {
+  const revisions = files.filter((f) => f.review_status === 'revision');
+  const approved = files.filter((f) => f.review_status === 'approved').length;
+  if (revisions.length) {
+    const note = [...new Set(revisions.map((f) => f.review_note).filter(Boolean))].join('\n');
+    return <ReviewBadge f={{ ...revisions[0], review_note: note }} />;
+  }
+  if (approved && approved < files.length) return <p className="px-1 text-xs text-white/50">{approved}/{files.length} dosya onaylandı</p>;
+  return <ReviewBadge f={files[0]} />;
 }
 
 function ReviewBadge({ f }: { f: TreeFile }) {

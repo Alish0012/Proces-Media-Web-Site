@@ -50,3 +50,15 @@ export async function fromDrop(dt: DataTransfer): Promise<PickedFile[]> {
   for (const e of entries) await walk(e, [], out);
   return out;
 }
+
+// Seçilenleri ayır: klasörsüz dosyalar ve en üst klasörüne göre gruplanmış klasörler.
+export function splitPicked(picked: PickedFile[]) {
+  const loose: File[] = [];
+  const folders = new Map<string, PickedFile[]>();
+  for (const p of picked) {
+    if (!p.dirs.length) loose.push(p.file);
+    else if (folders.has(p.dirs[0])) folders.get(p.dirs[0])!.push(p);
+    else folders.set(p.dirs[0], [p]);
+  }
+  return { loose, folders };
+}

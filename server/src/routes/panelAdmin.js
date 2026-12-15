@@ -133,7 +133,7 @@ router.get('/clients', admin, async (req, res, next) => {
       `SELECT c.user_id, c.status, c.upload_enabled, c.quota_bytes, c.created_at, u.name, u.email,
          COALESCE(SUM(f.size_bytes) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'upload'), 0)::bigint AS used_bytes,
          COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'upload') AS file_count,
-         COUNT(f.id) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'delivery') AS delivery_count
+         COUNT(DISTINCT COALESCE('g:' || f.group_name, f.id::text)) FILTER (WHERE f.deleted_at IS NULL AND f.status = 'ready' AND f.kind = 'delivery') AS delivery_count
        FROM panel_clients c JOIN users u ON u.id = c.user_id
        LEFT JOIN panel_files f ON f.user_id = c.user_id
        WHERE c.status <> 'pending' OR c.drive_folder_id IS NOT NULL
@@ -192,18 +192,23 @@ router.get('/clients/:userId/items', admin, async (req, res, next) => {
     const userId = Number(req.params.userId);
     const [folders, files] = await Promise.all([
       db.query(
-        `SELECT id, parent_id, name FROM panel_folders WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name`,
+        `SELECT id, parent_id, name, drive_folder_id FROM panel_folders WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name`,
         [userId]
       ),
       db.query(
-        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name FROM panel_files
+        `SELECT id, folder_id, kind, name, size_bytes, mime_type, created_at, review_status, review_note, reviewed_at, group_name, sub_path FROM panel_files
          WHERE user_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at DESC`,
         [userId]
       ),
     ]);
     const all = files.rows.map(links.withLinks);
     res.json({
-      folders: folders.rows,
+      folders: folders.rows.map(({ drive_folder_id, ...f }) => ({
+        ...f,
+        zip_url: links.zipUrl({ uid: userId, kind: 'folder', folderId: f.id }),
+        drive_url: `https://drive.google.com/drive/folders/${drive_folder_id}`,
+      })),
+      groups: links.groupLinks(userId, files.rows),
       files: all.filter((f) => f.kind === 'upload'),
       deliveries: all.filter((f) => f.kind === 'delivery'),
     });
@@ -231,25 +236,53 @@ async function deliveryFolder(userId) {
   return created.id;
 }
 
-// Teslim klasörü (ör. "Düğün Teslim"): Drive'da "Teslim Edilenler/<ad>" olarak bir kez açılır.
-async function deliveryGroupFolder(userId, groupName) {
-  const base = await deliveryFolder(userId);
-  if (!groupName) return base;
-  const { rows } = await db.query(
-    'SELECT drive_folder_id FROM panel_delivery_groups WHERE user_id = $1 AND name = $2',
-    [userId, groupName]
-  );
-  if (rows[0]) {
-    const f = await drive.getFile(rows[0].drive_folder_id).catch(() => null);
-    if (f && !f.trashed && (f.parents || []).includes(base)) return rows[0].drive_folder_id;
-  }
-  const created = await drive.createFolder(groupName, base);
-  await db.query(
-    `INSERT INTO panel_delivery_groups (user_id, name, drive_folder_id) VALUES ($1, $2, $3)
-     ON CONFLICT (user_id, name) DO UPDATE SET drive_folder_id = EXCLUDED.drive_folder_id`,
-    [userId, groupName, created.id]
-  );
-  return created.id;
+// Aynı anda gelen yüklemeler aynı klasörü iki kez açmasın diye müşteri başına sıraya sokulur;
+// doğrulanan klasörler kısa süre hatırlanır (dosya başına Drive'a tekrar sorulmaz).
+const folderLocks = new Map();
+const folderCache = new Map(); // `${userId}|${yol}` → { id, until }
+const CACHE_MS = 5 * 60 * 1000;
+
+function withFolderLock(userId, fn) {
+  const run = (folderLocks.get(userId) || Promise.resolve()).then(fn, fn);
+  const tail = run.catch(() => {});
+  folderLocks.set(userId, tail);
+  tail.then(() => folderLocks.get(userId) === tail && folderLocks.delete(userId));
+  return run;
+}
+
+function forgetFolders(userId) {
+  for (const key of folderCache.keys()) if (key.startsWith(`${userId}|`)) folderCache.delete(key);
+}
+
+// Teslim klasörü: Drive'da "Teslim Edilenler/<klasör>/<alt klasör>" yolu bir kez açılır.
+function deliveryPathFolder(userId, parts) {
+  return withFolderLock(userId, async () => {
+    const full = `${userId}|${parts.join('/')}`;
+    const hit = folderCache.get(full);
+    if (hit && hit.until > Date.now()) return hit.id;
+
+    let parent = await deliveryFolder(userId);
+    for (let i = 1; i <= parts.length; i++) {
+      const name = parts.slice(0, i).join('/');
+      const { rows } = await db.query(
+        'SELECT drive_folder_id FROM panel_delivery_groups WHERE user_id = $1 AND name = $2',
+        [userId, name]
+      );
+      let id = rows[0]?.drive_folder_id;
+      const f = id ? await drive.getFile(id).catch(() => null) : null;
+      if (!f || f.trashed || !(f.parents || []).includes(parent)) {
+        id = (await drive.createFolder(parts[i - 1], parent)).id;
+        await db.query(
+          `INSERT INTO panel_delivery_groups (user_id, name, drive_folder_id) VALUES ($1, $2, $3)
+           ON CONFLICT (user_id, name) DO UPDATE SET drive_folder_id = EXCLUDED.drive_folder_id`,
+          [userId, name, id]
+        );
+      }
+      parent = id;
+    }
+    folderCache.set(full, { id: parent, until: Date.now() + CACHE_MS });
+    return parent;
+  });
 }
 
 router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
@@ -261,8 +294,11 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
     if (!name || !Number.isSafeInteger(size) || size <= 0) {
       return res.status(400).json({ error: 'Dosya bilgisi geçersiz.' });
     }
-    const groupName = cleanName(req.body.groupName) || null;
-    const parentId = await deliveryGroupFolder(userId, groupName);
+    // dirs: ["Düğün", "Drone"] → klasör "Düğün", alt yol "Drone"
+    const parts = (Array.isArray(req.body.dirs) ? req.body.dirs : []).map(cleanName).filter(Boolean).slice(0, 20);
+    const groupName = parts[0] || null;
+    const subPath = parts.slice(1).join('/') || null;
+    const parentId = await deliveryPathFolder(userId, parts);
     const origin = config.webUrl.replace(/\/$/, '');
     const reqOrigin = req.get('origin');
     const uploadUrl = await drive.createResumableSession({
@@ -273,9 +309,9 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
       origin: reqOrigin && reqOrigin.replace('://www.', '://') === origin ? reqOrigin : origin,
     });
     const { rows } = await db.query(
-      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by, review_status, group_name)
-       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5, 'pending', $6) RETURNING id`,
-      [userId, name, size, mimeType, req.user.id, groupName]
+      `INSERT INTO panel_files (user_id, folder_id, name, size_bytes, mime_type, kind, uploaded_by, review_status, group_name, sub_path)
+       VALUES ($1, NULL, $2, $3, $4, 'delivery', $5, 'pending', $6, $7) RETURNING id`,
+      [userId, name, size, mimeType, req.user.id, groupName, subPath]
     );
     res.status(201).json({ uploadId: rows[0].id, uploadUrl });
   } catch (err) {
@@ -289,7 +325,7 @@ router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
       `SELECT f.*, COALESCE(g.drive_folder_id, c.delivery_folder_id) AS delivery_folder_id, u.email, u.name AS user_name
        FROM panel_files f
        JOIN panel_clients c ON c.user_id = f.user_id JOIN users u ON u.id = f.user_id
-       LEFT JOIN panel_delivery_groups g ON g.user_id = f.user_id AND g.name = f.group_name
+       LEFT JOIN panel_delivery_groups g ON g.user_id = f.user_id AND g.name = concat_ws('/', f.group_name, f.sub_path)
        WHERE f.id = $1 AND f.kind = 'delivery' AND f.status = 'uploading' AND f.deleted_at IS NULL`,
       [Number(req.params.id)]
     );
@@ -310,22 +346,78 @@ router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
       file.mimeType || row.mime_type,
       row.id,
     ]);
-    await logEvent(row.user_id, 'delivery', row.group_name ? `${row.group_name} / ${row.name}` : row.name);
-    // Klasör halinde çok dosya teslim edilince müşteriye dosya başına e-posta gitmesin:
-    // son 10 dakikada başka teslim tamamlandıysa e-posta atlanır.
-    const recent = await db.query(
-      `SELECT 1 FROM panel_files WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready'
-         AND id <> $2 AND created_at > now() - interval '10 minutes' LIMIT 1`,
-      [row.user_id, row.id]
-    );
-    if (!recent.rows[0]) {
-      mailer
-        .sendPanelDeliveryEmail(row.email, { fileName: row.group_name || row.name })
-        .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+    // Klasör yüklemede dosya başına olay/e-posta üretilmez; hepsi bitince /notify tek kez haber verir.
+    if (!req.body.silent) {
+      await logEvent(row.user_id, 'delivery', row.name);
+      // Peş peşe tek tek dosya yüklenirse 10 dakikada en fazla bir e-posta.
+      const recent = await db.query(
+        `SELECT 1 FROM panel_files WHERE user_id = $1 AND kind = 'delivery' AND status = 'ready'
+           AND id <> $2 AND created_at > now() - interval '10 minutes' LIMIT 1`,
+        [row.user_id, row.id]
+      );
+      if (!recent.rows[0]) {
+        mailer
+          .sendPanelDeliveryEmail(row.email, { fileName: row.name })
+          .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+      }
     }
     res.json({ ok: true });
   } catch (err) {
     if (err.code === '23505') return res.status(400).json({ error: 'Bu dosya zaten kayıtlı.' });
+    next(err);
+  }
+});
+
+// Klasör teslimi tamamlandı: müşteriye tek e-posta, tek hareket kaydı.
+router.post('/clients/:userId/deliveries/notify', admin, async (req, res, next) => {
+  try {
+    const userId = Number(req.params.userId);
+    const group = cleanName(req.body.group);
+    const { rows } = await db.query(
+      `SELECT u.email, count(f.id)::int AS n FROM users u
+       JOIN panel_files f ON f.user_id = u.id AND f.kind = 'delivery' AND f.group_name = $2
+         AND f.status = 'ready' AND f.deleted_at IS NULL
+       WHERE u.id = $1 GROUP BY u.email`,
+      [userId, group]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Klasör bulunamadı.' });
+    const title = `${group} (${rows[0].n} dosya)`;
+    await logEvent(userId, 'delivery', title);
+    mailer
+      .sendPanelDeliveryEmail(rows[0].email, { fileName: title })
+      .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Teslim klasörünü içindekilerle birlikte kaldır (Drive çöpüne, 30 gün geri alınabilir).
+router.delete('/clients/:userId/deliveries/group', admin, async (req, res, next) => {
+  try {
+    const userId = Number(req.params.userId);
+    const group = String(req.query.name || '');
+    const { rows: files } = await db.query(
+      `SELECT id, drive_file_id FROM panel_files
+       WHERE user_id = $1 AND kind = 'delivery' AND group_name = $2 AND status = 'ready' AND deleted_at IS NULL`,
+      [userId, group]
+    );
+    if (!files.length) return res.status(404).json({ error: 'Klasör bulunamadı.' });
+    const { rows: g } = await db.query(
+      'SELECT drive_folder_id FROM panel_delivery_groups WHERE user_id = $1 AND name = $2',
+      [userId, group]
+    );
+    if (g[0]) await drive.trash(g[0].drive_folder_id);
+    else for (const f of files) await drive.trash(f.drive_file_id);
+    await db.query('UPDATE panel_files SET deleted_at = now() WHERE id = ANY($1)', [files.map((f) => f.id)]);
+    await db.query(
+      `DELETE FROM panel_delivery_groups WHERE user_id = $1 AND (name = $2 OR left(name, length($2) + 1) = $2 || '/')`,
+      [userId, group]
+    );
+    forgetFolders(userId);
+    await logEvent(userId, 'delete_delivery', `${group} (${files.length} dosya)`);
+    res.json({ ok: true });
+  } catch (err) {
     next(err);
   }
 });
@@ -362,10 +454,14 @@ router.get('/notifications', admin, async (req, res, next) => {
          JOIN users u ON u.id = r.user_id WHERE r.status = 'pending' ORDER BY r.created_at`
       ),
       db.query(
-        `SELECT f.id, f.name AS file_name, f.review_status, f.review_note, f.reviewed_at, u.id AS user_id, u.name, u.email
+        // Klasör toplu yanıtlandığında dosya başına değil klasör başına tek bildirim.
+        `SELECT min(f.id) AS id, f.review_status, f.review_note, f.reviewed_at, u.id AS user_id, u.name, u.email,
+           CASE WHEN count(*) > 1 THEN f.group_name || ' (' || count(*) || ' dosya)' ELSE min(f.name) END AS file_name
          FROM panel_files f JOIN users u ON u.id = f.user_id
          WHERE f.kind = 'delivery' AND f.deleted_at IS NULL AND f.review_status IN ('approved', 'revision')
            AND f.reviewed_at > now() - interval '14 days'
+         GROUP BY u.id, f.group_name, f.review_status, f.review_note, f.reviewed_at,
+           CASE WHEN f.group_name IS NULL THEN f.id END
          ORDER BY f.reviewed_at`
       ),
     ]);
