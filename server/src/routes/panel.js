@@ -8,6 +8,7 @@ const { requireAuth } = require('../middleware/auth');
 const drive = require('../services/drive');
 const mailer = require('../services/mailer');
 const links = require('../services/panelLinks');
+const { dayName, FOLDER_ORDER } = require('../services/dates');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -143,7 +144,7 @@ router.get('/items', requireApproved(), async (req, res, next) => {
       folderStats(req.user.id),
       db.query(
         `SELECT id, name, created_at FROM panel_folders
-         WHERE user_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL ORDER BY name`,
+         WHERE user_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL ORDER BY ${FOLDER_ORDER}`,
         [req.user.id, folder.id]
       ),
       db.query(
@@ -253,6 +254,39 @@ router.get('/all-files', requireApproved(), async (req, res, next) => {
     res.json({ files: rows.map(links.withLinks) });
   } catch (err) {
     next(err);
+  }
+});
+
+// Ana klasörden yüklemeye başlanınca o günün tarihli klasörü açılır (varsa o kullanılır).
+// Aynı anda iki istek gelirse iki klasör açılmasın diye müşteri başına kilitlenir.
+router.post('/folders/today', requireApproved(), async (req, res, next) => {
+  const client = await db.pool.connect();
+  try {
+    const name = dayName();
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(4242, $1)', [req.user.id]);
+    const { rows } = await client.query(
+      `SELECT id, name, created_at FROM panel_folders
+       WHERE user_id = $1 AND parent_id IS NULL AND name = $2 AND deleted_at IS NULL LIMIT 1`,
+      [req.user.id, name]
+    );
+    let folder = rows[0];
+    if (!folder) {
+      const created = await drive.createFolder(name, req.client.drive_folder_id);
+      const ins = await client.query(
+        `INSERT INTO panel_folders (user_id, parent_id, name, drive_folder_id) VALUES ($1, NULL, $2, $3)
+         RETURNING id, name, created_at`,
+        [req.user.id, name, created.id]
+      );
+      folder = ins.rows[0];
+    }
+    await client.query('COMMIT');
+    res.json({ folder });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client.release();
   }
 });
 

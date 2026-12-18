@@ -181,6 +181,20 @@ async function update(id, body) {
 }
 
 const rename = (id, name) => update(id, { name });
+
+// Dosya/klasörü başka bir klasöre taşı (eski üst klasörlerinden çıkarılır).
+async function move(id, newParentId) {
+  const file = await getFile(id);
+  const remove = (file.parents || []).filter((p) => p !== newParentId).join(',');
+  if (!remove && (file.parents || []).includes(newParentId)) return;
+  const q = new URLSearchParams({ addParents: newParentId, fields: 'id' });
+  if (remove) q.set('removeParents', remove);
+  await driveFetch(`${API}/files/${encodeURIComponent(id)}?${q}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+}
 const trash = (id) => update(id, { trashed: true });
 const untrash = (id) => update(id, { trashed: false });
 
@@ -228,6 +242,7 @@ module.exports = {
   rootFolderId,
   createFolder,
   getFile,
+  move,
   rename,
   trash,
   untrash,

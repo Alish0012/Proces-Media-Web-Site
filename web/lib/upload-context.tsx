@@ -152,7 +152,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           await apiFetch(`/api/panel-admin/clients/${job.target.userId}/deliveries/notify`, {
             method: 'POST',
             token: tokenRef.current,
-            body: { group: job.name },
+            body: { name: job.name, count: job.parts.length - skipped },
           }).catch(() => {});
         }
         patch(job.key, {

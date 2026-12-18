@@ -235,18 +235,32 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
     if (allowed.length < picked.length) setError(CAMERA_MESSAGE);
     const { loose, folders } = splitPicked(allowed);
     const active = uploads.filter(isActiveUpload);
-    const where = items?.path.length ? items.path.map((p) => p.name).join(' / ') : 'Ana klasör';
+    // Ana klasördeyken yükleme o günün tarihli klasörüne gider (yoksa açılır); bir klasörün
+    // içindeyken oraya gider.
+    let target = folderId;
+    let where = items?.path.length ? items.path.map((p) => p.name).join(' / ') : 'Ana klasör';
+    if (folderId === null) {
+      try {
+        const d = await apiFetch<{ folder: Folder }>('/api/panel/folders/today', { method: 'POST', token });
+        target = d.folder.id;
+        where = d.folder.name;
+      } catch (err) {
+        setError(errMsg(err));
+        return;
+      }
+      load();
+    }
 
     const fresh = loose.filter((f) => !active.some((u) => !u.folder && u.name === f.name && u.size === f.size));
     if (fresh.length < loose.length) setError('Bazı dosyalar zaten yükleniyor, ikinci kez eklenmedi.');
-    if (fresh.length) enqueue(fresh, { kind: 'panel', folderId, label: where });
+    if (fresh.length) enqueue(fresh, { kind: 'panel', folderId: target, label: where });
 
     for (const [name, list] of folders) {
       if (active.some((u) => u.folder && u.name === name && u.folder.total === list.length)) {
         setError(`"${name}" klasörü zaten yükleniyor.`);
         continue;
       }
-      const ids = new Map<string, number | null>([['', folderId]]);
+      const ids = new Map<string, number | null>([['', target]]);
       setPreparing(true);
       try {
         for (const p of list) {
@@ -273,7 +287,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
       enqueueFolder(
         name,
         list.map((p) => ({ file: p.file, target: { kind: 'panel', folderId: ids.get(p.dirs.join('/')) ?? null, label: where } })),
-        { kind: 'panel', folderId, label: where }
+        { kind: 'panel', folderId: target, label: where }
       );
       load();
     }

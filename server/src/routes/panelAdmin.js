@@ -7,6 +7,7 @@ const { requireRole } = require('../middleware/auth');
 const drive = require('../services/drive');
 const mailer = require('../services/mailer');
 const links = require('../services/panelLinks');
+const { dayName } = require('../services/dates');
 
 const router = express.Router();
 const admin = requireRole('admin');
@@ -294,10 +295,12 @@ router.post('/clients/:userId/deliveries', admin, async (req, res, next) => {
     if (!name || !Number.isSafeInteger(size) || size <= 0) {
       return res.status(400).json({ error: 'Dosya bilgisi geçersiz.' });
     }
-    // dirs: ["Düğün", "Drone"] → klasör "Düğün", alt yol "Drone"
-    const parts = (Array.isArray(req.body.dirs) ? req.body.dirs : []).map(cleanName).filter(Boolean).slice(0, 20);
-    const groupName = parts[0] || null;
-    const subPath = parts.slice(1).join('/') || null;
+    // Teslimler günün tarihli klasörüne gider; seçilen klasör onun içinde alt klasör olur.
+    // dirs: ["Düğün", "Drone"] → "18.12.2026/Düğün/Drone"
+    const dirs = (Array.isArray(req.body.dirs) ? req.body.dirs : []).map(cleanName).filter(Boolean).slice(0, 20);
+    const parts = [dayName(), ...dirs];
+    const groupName = parts[0];
+    const subPath = dirs.join('/') || null;
     const parentId = await deliveryPathFolder(userId, parts);
     const origin = config.webUrl.replace(/\/$/, '');
     const reqOrigin = req.get('origin');
@@ -372,17 +375,12 @@ router.post('/deliveries/:id/complete', admin, async (req, res, next) => {
 router.post('/clients/:userId/deliveries/notify', admin, async (req, res, next) => {
   try {
     const userId = Number(req.params.userId);
-    const group = cleanName(req.body.group);
-    const { rows } = await db.query(
-      `SELECT u.email, count(f.id)::int AS n FROM users u
-       JOIN panel_files f ON f.user_id = u.id AND f.kind = 'delivery' AND f.group_name = $2
-         AND f.status = 'ready' AND f.deleted_at IS NULL
-       WHERE u.id = $1 GROUP BY u.email`,
-      [userId, group]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'Klasör bulunamadı.' });
-    const title = `${group} (${rows[0].n} dosya)`;
-    await logEvent(userId, 'delivery', title);
+    const name = cleanName(req.body.name);
+    const count = Math.max(1, Number(req.body.count) || 1);
+    const { rows } = await db.query('SELECT email FROM users WHERE id = $1', [userId]);
+    if (!rows[0]) return res.status(404).json({ error: 'Müşteri bulunamadı.' });
+    const title = `${name} (${count} dosya)`;
+    await logEvent(userId, 'delivery', `${dayName()} / ${title}`);
     mailer
       .sendPanelDeliveryEmail(rows[0].email, { fileName: title })
       .catch((e) => console.error('Teslim e-postası gönderilemedi:', e.message));
