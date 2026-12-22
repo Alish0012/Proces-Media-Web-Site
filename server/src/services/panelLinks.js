@@ -4,10 +4,10 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 
 const PURPOSE = 'panel-file';
-const TTL = '7h';
+const TTL = '25h'; // çok büyük dosya yavaş internette saatler sürebilir
 
 // Token saat başına sabitlenir: listeler kendiliğinden yenilendikçe adresler değişip küçük
-// resimler baştan indirilmesin. Bağlantı en az 6 saat geçerli kalır.
+// resimler baştan indirilmesin. Bağlantı en az 24 saat geçerli kalır.
 const issuedAt = () => Math.floor(Date.now() / 3600000) * 3600;
 
 function sign(fileId) {

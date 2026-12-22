@@ -5,6 +5,7 @@ const { pipeline } = require('stream/promises');
 const express = require('express');
 const db = require('../db');
 const drive = require('../services/drive');
+const { readRange } = require('../services/driveStream');
 const links = require('../services/panelLinks');
 const { createZip } = require('../services/zipStream');
 
@@ -20,7 +21,7 @@ async function loadFile(req, res) {
     return null;
   }
   const { rows } = await db.query(
-    `SELECT f.id, f.name, f.mime_type, f.size_bytes, f.drive_file_id FROM panel_files f
+    `SELECT f.id, f.name, f.mime_type, f.size_bytes, f.drive_file_id, f.created_at FROM panel_files f
      WHERE f.id = $1 AND f.status = 'ready' AND f.deleted_at IS NULL`,
     [id]
   );
@@ -44,7 +45,7 @@ function pipe(upstream, req, res, controller) {
 async function zipEntries(scope) {
   if (scope.kind === 'delivery') {
     const { rows } = await db.query(
-      `SELECT name, sub_path, drive_file_id, size_bytes, created_at FROM panel_files
+      `SELECT id, name, sub_path, drive_file_id, size_bytes, created_at FROM panel_files
        WHERE user_id = $1 AND kind = 'delivery' AND group_name = $2 AND status = 'ready' AND deleted_at IS NULL
        ORDER BY sub_path NULLS FIRST, name`,
       [scope.uid, scope.group]
@@ -52,6 +53,7 @@ async function zipEntries(scope) {
     return {
       name: scope.group,
       files: rows.map((f) => ({
+        id: f.id,
         driveId: f.drive_file_id,
         path: [scope.group, f.sub_path, f.name].filter(Boolean).join('/'),
         size: Number(f.size_bytes),
@@ -66,7 +68,7 @@ async function zipEntries(scope) {
        SELECT c.id, c.name, t.path || '/' || c.name FROM panel_folders c JOIN t ON c.parent_id = t.id
        WHERE c.deleted_at IS NULL
      )
-     SELECT t.path, f.name, f.drive_file_id, f.size_bytes, f.created_at FROM t
+     SELECT t.path, f.id, f.name, f.drive_file_id, f.size_bytes, f.created_at FROM t
      LEFT JOIN panel_files f ON f.folder_id = t.id AND f.status = 'ready' AND f.deleted_at IS NULL AND f.kind = 'upload'
      ORDER BY t.path, f.name`,
     [scope.folderId, scope.uid]
@@ -75,7 +77,7 @@ async function zipEntries(scope) {
     name: rows[0] ? rows[0].path.split('/')[0] : '',
     files: rows
       .filter((r) => r.drive_file_id)
-      .map((r) => ({ driveId: r.drive_file_id, path: `${r.path}/${r.name}`, size: Number(r.size_bytes), date: r.created_at })),
+      .map((r) => ({ id: r.id, driveId: r.drive_file_id, path: `${r.path}/${r.name}`, size: Number(r.size_bytes), date: r.created_at })),
   };
 }
 
@@ -100,6 +102,19 @@ router.get('/zip', async (req, res, next) => {
     const { name, files } = await zipEntries(scope);
     if (!files.length) return res.status(404).json({ error: 'Klasörde dosya yok.' });
 
+    // Site içi indirici ZIP'i tarayıcıda kurar: dosyaları parça parça kendisi çeker.
+    if (req.query.plan) {
+      const names = new Set();
+      return res.set('Cache-Control', 'no-store').json({
+        files: files.map((f) => ({
+          path: uniquePath(f.path, names),
+          size: f.size,
+          date: f.date,
+          url: links.withLinks({ id: f.id, size_bytes: f.size }).download_url,
+        })),
+      });
+    }
+
     const used = new Set();
     const zip = createZip(
       files.map((f) => ({
@@ -107,7 +122,7 @@ router.get('/zip', async (req, res, next) => {
         size: f.size,
         date: f.date,
         // Sıradaki dosya, önceki tamamen gönderilmeden Drive'dan istenmez.
-        open: async () => (await drive.download(f.driveId, { signal: controller.signal })).body,
+        open: () => (f.size ? readRange(f.driveId, 0, f.size - 1, controller.signal) : []),
       }))
     );
     const encoded = encodeURIComponent(`${name}.zip`);
@@ -131,33 +146,66 @@ router.get('/zip', async (req, res, next) => {
   }
 });
 
+// "bytes=0-99", "bytes=100-", "bytes=-500" → [baş, son]; geçersizse null
+function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header || '');
+  if (!m || (!m[1] && !m[2])) return undefined;
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  return start <= end && start < size ? [start, end] : null;
+}
+
 router.get('/:id', async (req, res, next) => {
   const controller = new AbortController();
   try {
     const file = await loadFile(req, res);
     if (!file) return;
-    const range = /^bytes=\d*-\d*$/.test(req.headers.range || '') ? req.headers.range : undefined;
-    const upstream = await drive.download(file.drive_file_id, { range, signal: controller.signal });
+    const size = Number(file.size_bytes);
+    // Dosya içeriği hiç değişmez; bu iki başlık sayesinde tarayıcı kopan indirmeye kaldığı
+    // yerden devam edebilir (yoksa baştan başlar ya da iptal eder).
+    const etag = `"pf-${file.id}-${size}"`;
+    const modified = new Date(file.created_at).toUTCString();
+    const ifRange = req.headers['if-range'];
+    let range = !ifRange || ifRange === etag || ifRange === modified ? parseRange(req.headers.range, size) : undefined;
+    if (range === null) return res.status(416).set('Content-Range', `bytes */${size}`).end();
 
     const inline = !req.query.dl && INLINE.test(file.mime_type);
     const encoded = encodeURIComponent(file.name);
-    res.status(upstream.status === 206 ? 206 : 200);
+    const [start, end] = range || [0, size - 1];
+    const body = readRange(file.drive_file_id, start, end, controller.signal);
+    res.on('close', () => !res.writableFinished && controller.abort());
+    // İlk parça gelmeden başlık gönderilmez ki Drive hatası düzgün hata koduyla dönsün.
+    const first = req.method === 'HEAD' || !size ? null : await body.next();
+
+    res.status(range ? 206 : 200);
     res.set({
       'Content-Type': inline ? file.mime_type : 'application/octet-stream',
+      'Content-Length': String(end - start + 1),
       'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${encoded}"; filename*=UTF-8''${encoded}`,
       'Accept-Ranges': 'bytes',
+      ETag: etag,
+      'Last-Modified': modified,
       'Cache-Control': 'private, max-age=3600',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; media-src 'self'; img-src 'self'",
     });
-    for (const h of ['content-length', 'content-range']) {
-      const v = upstream.headers.get(h);
-      if (v) res.set(h, v);
-    }
-    pipe(upstream, req, res, controller);
+    if (range) res.set('Content-Range', `bytes ${start}-${end}/${size}`);
+    if (!first) return res.end();
+    await pipeline(
+      Readable.from(
+        (async function* () {
+          yield first.value;
+          yield* body;
+        })(),
+        { objectMode: false }
+      ),
+      res
+    );
   } catch (err) {
     if (controller.signal.aborted) return;
-    next(err);
+    if (!res.headersSent) return next(err);
+    console.error('İndirme hatası:', err.message);
+    res.destroy();
   }
 });
 

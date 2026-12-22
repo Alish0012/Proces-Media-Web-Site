@@ -10,6 +10,8 @@ import { CartProvider } from '@/lib/cart-context';
 import AdminNotifier from '@/components/AdminNotifier';
 import UploadDock from '@/components/UploadDock';
 import { PromoAutoRedeem } from '@/components/PromoCodePanel';
+import DownloadDock from '@/components/DownloadDock';
+import { DownloadProvider } from '@/lib/download-context';
 import { UploadProvider } from '@/lib/upload-context';
 
 const spaceGrotesk = Space_Grotesk({
@@ -42,12 +44,18 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <AuthProvider>
             <CartProvider>
               <UploadProvider>
+              <DownloadProvider>
                 <Navbar />
                 <main className="min-h-[70vh]">{children}</main>
                 <Footer />
                 <AdminNotifier />
-                <UploadDock />
+                {/* Sol alt köşe: yüklemeler ve indirmeler üst üste (açık pencerelerin de önünde) */}
+                <div className="fixed bottom-5 left-5 z-[101] flex w-[min(380px,calc(100vw-2.5rem))] flex-col gap-3 empty:hidden">
+                  <UploadDock />
+                  <DownloadDock />
+                </div>
                 <PromoAutoRedeem />
+              </DownloadProvider>
               </UploadProvider>
             </CartProvider>
           </AuthProvider>

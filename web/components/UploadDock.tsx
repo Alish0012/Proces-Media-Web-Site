@@ -32,7 +32,7 @@ export default function UploadDock() {
   const sent = active.reduce((a, u) => a + u.sent, 0);
 
   return (
-    <div className="fixed bottom-5 left-5 z-[89] w-[min(380px,calc(100vw-2.5rem))] overflow-hidden rounded-2xl border border-white/10 bg-surface-card shadow-2xl shadow-black/60">
+    <div className="overflow-hidden rounded-2xl border border-white/10 bg-surface-card shadow-2xl shadow-black/60">
       <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3 text-sm">
         <button onClick={() => setCollapsed((v) => !v)} className="min-w-0 text-left">
           <p className="font-semibold text-paper">

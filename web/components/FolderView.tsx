@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import PanelFilePreview, { FileThumb, PanelFile } from '@/components/PanelFilePreview';
+import { DownloadLink } from '@/lib/download-context';
 import { formatBytes } from '@/lib/panelUpload';
 
 // path: klasörün içindeki alt klasör yolu ("" = klasörün kökü)
@@ -53,9 +54,9 @@ export function FolderCard({
         <div className="flex gap-2">
           <button onClick={onOpen} className="btn-noir-outline flex-1 !px-3 !py-2 text-xs">Aç</button>
           {zipUrl && files.length > 0 && (
-            <a href={zipUrl} className="btn-noir-outline flex-1 !px-3 !py-2 text-center text-xs" title="Klasörün tamamını tek ZIP olarak indir">
+            <DownloadLink zip href={zipUrl} name={name} size={bytes} className="btn-noir-outline flex-1 !px-3 !py-2 text-center text-xs" title="Klasörün tamamını tek ZIP olarak indir">
               İndir
-            </a>
+            </DownloadLink>
           )}
         </div>
         {children && <div className="mt-auto space-y-2">{children}</div>}
@@ -115,7 +116,7 @@ export function FolderModal({
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-3 text-sm">
-            {zipUrl && files.length > 0 && <a href={zipUrl} className="btn-noir !px-4 !py-2">Klasörü indir</a>}
+            {zipUrl && files.length > 0 && <DownloadLink zip href={zipUrl} name={name} size={bytes} className="btn-noir !px-4 !py-2">Klasörü indir</DownloadLink>}
             <button onClick={onClose} className="btn-noir-outline !px-4 !py-2" aria-label="Kapat">✕</button>
           </div>
         </div>
@@ -165,7 +166,7 @@ export function FileTile({ file, onOpen, extra }: { file: PanelFile; onOpen: () 
           </span>
         </span>
         <span className="flex shrink-0 gap-2">
-          <a href={file.download_url} className="text-white/60 hover:text-white">İndir</a>
+          <DownloadLink href={file.download_url} name={file.name} size={file.size_bytes} className="text-white/60 hover:text-white">İndir</DownloadLink>
           {extra}
         </span>
       </div>

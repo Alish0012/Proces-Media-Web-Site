@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { DownloadLink } from '@/lib/download-context';
 import { formatBytes } from '@/lib/panelUpload';
 
 export type PanelFile = {
@@ -83,7 +84,7 @@ export default function PanelFilePreview({
                 <button onClick={onNext} disabled={!onNext} className="btn-noir-outline !px-3 !py-2 disabled:opacity-30" aria-label="Sonraki">›</button>
               </span>
             )}
-            <a href={file.download_url} className="btn-noir !px-5 !py-2">İndir</a>
+            <DownloadLink href={file.download_url} name={file.name} size={file.size_bytes} className="btn-noir !px-5 !py-2">İndir</DownloadLink>
             <button onClick={onClose} className="btn-noir-outline !px-4 !py-2" aria-label="Kapat">✕</button>
           </div>
         </div>
@@ -99,7 +100,7 @@ export default function PanelFilePreview({
           {k === 'other' && (
             <p className="p-12 text-center text-white/60">
               Bu dosya türü tarayıcıda önizlenemiyor. <br />
-              <a href={file.download_url} className="text-paper underline underline-offset-4">İndirerek açabilirsiniz.</a>
+              <DownloadLink href={file.download_url} name={file.name} size={file.size_bytes} className="text-paper underline underline-offset-4">İndirerek açabilirsiniz.</DownloadLink>
             </p>
           )}
         </div>

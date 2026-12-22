@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import PageTransition from '@/components/PageTransition';
 import { useAuth } from '@/lib/auth-context';
 import { apiFetch, ApiError } from '@/lib/api';
+import { DownloadLink } from '@/lib/download-context';
 import { CAMERA_MESSAGE, formatBytes, isCameraCapture } from '@/lib/panelUpload';
 import { UPLOAD_DONE_EVENT, isActiveUpload, useUploads } from '@/lib/upload-context';
 import { PickedFile, fromDrop, fromInput, splitPicked } from '@/lib/folderFiles';
@@ -435,7 +436,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
               <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
                 <span className="text-white/40">{formatBytes(f.size_bytes)}</span>
                 <span className="hidden text-white/30 sm:inline">{new Date(f.created_at).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}</span>
-                <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
+                <DownloadLink href={f.download_url} name={f.name} size={f.size_bytes} className="text-white/60 hover:text-white">İndir</DownloadLink>
               </span>
             </div>
           ))}
@@ -471,7 +472,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
             </span>
             <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
               {f.file_count > 0 && (
-                <a href={f.zip_url} className="text-white/60 hover:text-white" title="Klasörün tamamını tek ZIP olarak indir">İndir</a>
+                <DownloadLink zip href={f.zip_url} name={f.name} size={f.size_bytes} className="text-white/60 hover:text-white" title="Klasörün tamamını tek ZIP olarak indir">İndir</DownloadLink>
               )}
               <button onClick={() => renameFolder(f)} className="text-white/50 opacity-60 hover:text-white group-hover:opacity-100">Yeniden adlandır</button>
               <button onClick={() => deleteFolder(f)} className="text-white/40 opacity-60 hover:text-red-400 group-hover:opacity-100">Sil</button>
@@ -495,7 +496,7 @@ function FileManager({ me, onChange }: { me: Me; onChange: () => void }) {
             <span className="flex shrink-0 items-center gap-4 text-sm" onClick={(e) => e.stopPropagation()}>
               <span className="text-white/40">{formatBytes(f.size_bytes)}</span>
               <span className="hidden text-white/30 sm:inline">{new Date(f.created_at).toLocaleDateString('tr-TR')}</span>
-              <a href={f.download_url} className="text-white/60 hover:text-white">İndir</a>
+              <DownloadLink href={f.download_url} name={f.name} size={f.size_bytes} className="text-white/60 hover:text-white">İndir</DownloadLink>
               <button onClick={() => deleteFile(f)} className="text-white/40 opacity-60 hover:text-red-400 group-hover:opacity-100">Sil</button>
             </span>
           </div>
@@ -653,7 +654,7 @@ function DeliveryCard({ f, onPreview, onReviewed }: { f: Delivery; onPreview: ()
             {formatBytes(f.size_bytes)} · {new Date(f.created_at).toLocaleDateString('tr-TR')}
           </span>
         </span>
-        <a href={f.download_url} className="btn-noir-outline shrink-0 !px-4 !py-2 text-xs">İndir</a>
+        <DownloadLink href={f.download_url} name={f.name} size={f.size_bytes} className="btn-noir-outline shrink-0 !px-4 !py-2 text-xs">İndir</DownloadLink>
       </div>
       <div className="mt-auto space-y-2 p-4 pt-3 text-sm">
         <ReviewActions
